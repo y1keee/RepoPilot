@@ -1,16 +1,16 @@
 """
-RepoPilot – hält deine Git/GitHub-Repos automatisch aktuell.
+UpKeep – hält deine Git/GitHub-Repos automatisch aktuell.
 
-Prinzip: Du baust für jedes Repo eine *Kachel* (Repo + wann es aktualisiert wird).
-Schaltest du bei einer Kachel "In Windows eintragen" ein, erzeugt RepoPilot ein
+Prinzip: Du baust für jedes Repo eine *Task* (Repo + wann es aktualisiert wird).
+Schaltest du bei einem Task "In Windows eintragen" ein, erzeugt UpKeep ein
 .bat-Skript und trägt es in die Windows-Aufgabenplanung ein. Ab dann erledigt Windows
-die Updates – RepoPilot muss dafür nicht laufen.
+die Updates – UpKeep muss dafür nicht laufen.
 
-Update-Service für 24/7-Apps: Hat eine Kachel eine App hinterlegt, macht die .bat zur
+Update-Service für 24/7-Apps: Hat ein Task eine App hinterlegt, macht die .bat zur
 geplanten Zeit: App sauber beenden → git pull (+ optionaler Build-Befehl) → App neu starten.
 Optional startet Windows die App bei der Anmeldung und ein Wächter startet sie nach Abstürzen neu.
 
-Zeitpläne pro Kachel
+Zeitpläne pro Task
   * Intervall      – alle 5 Min … 12 Std
   * Täglich        – zu einer Uhrzeit an ausgewählten Wochentagen (verpasste Termine werden nachgeholt)
   * Bei Anmeldung  – einmal, sobald du dich bei Windows anmeldest
@@ -28,6 +28,10 @@ import datetime
 import re
 import shutil
 import ctypes
+import tempfile
+import zipfile
+import urllib.parse
+import urllib.request
 from xml.sax.saxutils import escape as xml_escape
 import uuid
 import winreg
@@ -39,13 +43,15 @@ import customtkinter as ctk
 import pystray
 from PIL import Image, ImageDraw
 
-APP_NAME = "RepoPilot"
-APP_VERSION = "4.0.0"
+APP_NAME = "UpKeep"
+APP_VERSION = "5.0.0"
 CONFIG_DIR = os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), APP_NAME)
 CONFIG_PATH = os.path.join(CONFIG_DIR, "config.json")
 LOG_PATH = os.path.join(CONFIG_DIR, "activity.log")
 ICON_PATH = os.path.join(CONFIG_DIR, "icon.ico")
 RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
+LEGACY_NAME = "RepoPilot"   # früherer Name – Einstellungen werden beim ersten Start übernommen
+LEGACY_DIR = os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), LEGACY_NAME)
 INSTANCE_PORT = 47813
 NO_WINDOW = 0x08000000
 
@@ -80,6 +86,19 @@ DEFAULT_CONFIG = {
 
 
 # --------------------------------------------------------------------------- helpers
+
+def migrate_legacy():
+    """Übernimmt Einstellungen aus %APPDATA%\\RepoPilot (früherer Name), falls UpKeep noch keine hat."""
+    old = os.path.join(LEGACY_DIR, "config.json")
+    if os.path.exists(CONFIG_PATH) or not os.path.exists(old):
+        return False
+    os.makedirs(CONFIG_DIR, exist_ok=True)
+    shutil.copy2(old, CONFIG_PATH)
+    for name in ("activity.log",):
+        if os.path.exists(os.path.join(LEGACY_DIR, name)):
+            shutil.copy2(os.path.join(LEGACY_DIR, name), os.path.join(CONFIG_DIR, name))
+    return True
+
 
 def load_config():
     cfg = json.loads(json.dumps(DEFAULT_CONFIG))
@@ -154,7 +173,7 @@ def inspect_repo(path):
 
 
 def new_tile(base=None, **overrides):
-    """Eine Kachel = ein Repo + wann es aktualisiert wird."""
+    """Ein Task = ein Repo + wann es aktualisiert wird."""
     base = base or {}
     tile = {
         "id": uuid.uuid4().hex[:10],
@@ -170,6 +189,14 @@ def new_tile(base=None, **overrides):
         "autostart": True,
         "autostash": base.get("autostash", False),
         "post_cmd": base.get("post_cmd", ""),
+        "source": "git",             # git | release
+        "release_url": "",
+        "release_repo": "",          # owner/repo
+        "release_tag": "",           # z. B. "dev-build"; leer = neuestes Release
+        "release_asset": "",         # Dateiname im Release, z. B. App.Windows.zip
+        "release_keep": [],          # Einträge, die NICHT ersetzt werden (nur angelegt, wenn sie fehlen)
+        "release_known": [],         # beim Scan gesehene Einträge der obersten Ebene
+        "release_new": True,         # neue Einträge aus künftigen Releases übernehmen
         "app_enabled": False,        # Update-Service: App beenden -> updaten -> neu starten
         "app_cmd": "",               # z. B. "python bot.py", "npm start", "MeineApp.exe"
         "app_window": "normal",      # normal | minimized | hidden
@@ -189,7 +216,9 @@ def new_tile(base=None, **overrides):
 
 TILE_EXPORT_KEYS = ("name", "path", "remote", "color", "mode", "interval", "time", "days",
                     "autostart", "autostash", "post_cmd", "app_enabled", "app_cmd", "app_window",
-                    "app_proc", "app_restart", "app_logon", "app_watchdog", "app_grace")
+                    "app_proc", "app_restart", "app_logon", "app_watchdog", "app_grace", "source",
+                    "release_url", "release_repo", "release_tag", "release_asset", "release_keep",
+                    "release_known", "release_new")
 
 
 def parse_time(text):
@@ -361,12 +390,17 @@ def autostart_command():
     return f'"{pyw}" "{os.path.abspath(__file__)}" --minimized'
 
 
-def autostart_value():
+def autostart_value(name=APP_NAME):
     try:
         with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY) as k:
-            return winreg.QueryValueEx(k, APP_NAME)[0]
+            return winreg.QueryValueEx(k, name)[0]
     except OSError:
         return None
+
+
+def remove_run_value(name):
+    with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY, 0, winreg.KEY_SET_VALUE) as k:
+        winreg.DeleteValue(k, name)
 
 
 def set_autostart(enabled):
@@ -382,19 +416,19 @@ def set_autostart(enabled):
 
 # --------------------------------------------------------------------------- Windows-Aufgaben (.bat + Aufgabenplanung)
 #
-# Jede Kachel im Autostart bekommt ein eigenes .bat-Skript und eine Windows-Aufgabe
-# unter "\RepoPilot\" in der Aufgabenplanung. Windows führt das Skript nach Plan aus –
-# RepoPilot selbst muss dafür NICHT laufen. Das Skript schreibt sein Ergebnis in
-# %APPDATA%\RepoPilot\status\<id>.txt und ins activity.log, damit die App es anzeigen kann.
+# Jeder Task im Autostart bekommt ein eigenes .bat-Skript und eine Windows-Aufgabe
+# unter "\UpKeep\" in der Aufgabenplanung. Windows führt das Skript nach Plan aus –
+# UpKeep selbst muss dafür NICHT laufen. Das Skript schreibt sein Ergebnis in
+# %APPDATA%\UpKeep\status\<id>.txt und ins activity.log, damit die App es anzeigen kann.
 
 TASK_DIR = os.path.join(CONFIG_DIR, "tasks")
 STATUS_DIR = os.path.join(CONFIG_DIR, "status")
-TASK_FOLDER = "RepoPilot"
+TASK_FOLDER = "UpKeep"
 DAYS_EN = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
 
 
 def task_name(t, suffix=""):
-    safe = re.sub(r"[^A-Za-z0-9 _.-]", "_", t.get("name") or "Kachel").strip()[:40] or "Kachel"
+    safe = re.sub(r"[^A-Za-z0-9 _.-]", "_", t.get("name") or "Task").strip()[:40] or "Task"
     return f"{TASK_FOLDER}\\{safe}_{t['id']}{suffix}"
 
 
@@ -432,7 +466,7 @@ def bat_safe(text):
 
 def bat_text(t):
     git_exe = shutil.which("git")
-    name = bat_safe(t.get("name")) or "Kachel"
+    name = bat_safe(t.get("name")) or "Task"
     repo = t["path"].replace("%", "%%")
     app = bool(t.get("app_enabled") and (t.get("app_cmd") or "").strip())
     always = app and t.get("app_restart") == "always"
@@ -440,14 +474,14 @@ def bat_text(t):
     post = (t.get("post_cmd") or "").strip()
     L = [
         "@echo off",
-        f"rem RepoPilot – automatisch erzeugt fuer die Kachel \"{name}\".",
+        f"rem UpKeep – automatisch erzeugt fuer den Task \"{name}\".",
         f"rem Plan: {schedule_text(t)}",
     ]
     if app:
         L.append("rem Update-Service: App beenden -> git pull -> App wieder starten")
         L.append("rem Aufruf ohne Parameter = Update. Mit Parameter: start | stop | restart | ensure")
     L += [
-        "rem Aenderungen bitte in RepoPilot machen, diese Datei wird beim Speichern ueberschrieben.",
+        "rem Aenderungen bitte in UpKeep machen, diese Datei wird beim Speichern ueberschrieben.",
         "chcp 65001 >nul",
         "setlocal",
         f'set "NAME={name}"',
@@ -529,7 +563,7 @@ def bat_text(t):
     return "\r\n".join(L)
 
 
-APPCTL_PS1 = r'''# RepoPilot – App-Steuerung (automatisch erzeugt, wird bei jedem Start von RepoPilot erneuert)
+APPCTL_PS1 = r'''# UpKeep – App-Steuerung (automatisch erzeugt, wird bei jedem Start von UpKeep erneuert)
 # Aufruf: appctl.ps1 -Action start|ensure|stop|restart -Config <kachel>.app.json
 param(
     [Parameter(Mandatory = $true)][string]$Action,
@@ -650,16 +684,18 @@ def write_support_files():
     os.makedirs(TASK_DIR, exist_ok=True)
     with open(APPCTL_PATH, "w", encoding="utf-8-sig", newline="\r\n") as f:
         f.write(APPCTL_PS1)
+    with open(RELUPD_PATH, "w", encoding="utf-8-sig", newline="\r\n") as f:
+        f.write(RELUPD_PS1)
 
 
 def write_bat(t):
-    """Schreibt .bat (und bei App-Kacheln die App-Konfiguration) für eine Kachel."""
+    """Schreibt .bat (und bei App-Tasks die App-Konfiguration) für einen Task."""
     os.makedirs(TASK_DIR, exist_ok=True)
     if t.get("app_enabled"):
         write_support_files()
         cfg = {
-            "name": t.get("name") or "Kachel",
-            "title": "RepoPilot - " + (bat_safe(t.get("name")) or "App"),
+            "name": t.get("name") or "Task",
+            "title": "UpKeep - " + (bat_safe(t.get("name")) or "App"),
             "cmd": t.get("app_cmd", ""),
             "dir": t["path"],
             "window": t.get("app_window", "normal"),
@@ -670,8 +706,11 @@ def write_bat(t):
         }
         with open(app_json_path(t), "w", encoding="utf-8") as f:
             json.dump(cfg, f, indent=2, ensure_ascii=False)
+    if t.get("source") == "release":
+        write_support_files()
+        write_release_json(t)
     with open(bat_path(t), "w", encoding="utf-8", newline="") as f:
-        f.write(bat_text(t))
+        f.write(bat_release_text(t) if t.get("source") == "release" else bat_text(t))
 
 
 def _task_xml(triggers, bat_args, desc, enabled):
@@ -679,7 +718,7 @@ def _task_xml(triggers, bat_args, desc, enabled):
     user = f"{os.environ.get('USERDOMAIN', '')}\\{os.environ.get('USERNAME', '')}"
     return f"""<?xml version="1.0" encoding="UTF-16"?>
 <Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
-  <RegistrationInfo><Author>RepoPilot</Author><Description>{esc(desc)}</Description></RegistrationInfo>
+  <RegistrationInfo><Author>UpKeep</Author><Description>{esc(desc)}</Description></RegistrationInfo>
   <Triggers>{triggers.replace("{USER}", esc(user))}</Triggers>
   <Principals><Principal id="Author"><UserId>{esc(user)}</UserId><LogonType>InteractiveToken</LogonType><RunLevel>LeastPrivilege</RunLevel></Principal></Principals>
   <Settings>
@@ -718,12 +757,12 @@ def task_xml(t, enabled=True):
     else:
         triggers = LOGON % "PT30S"
     what = "App beenden, updaten, neu starten" if t.get("app_enabled") else "Repo updaten"
-    desc = f"RepoPilot-Kachel „{t['name']}“ – {what} – {schedule_text(t)}. Repo: {t['path']}"
+    desc = f"UpKeep-Task „{t['name']}“ – {what} – {schedule_text(t)}. Repo: {t['path']}"
     return _task_xml(triggers, f'--headless cmd.exe /c "{bat_path(t)}"', desc, enabled)
 
 
 def app_task_xml(t, enabled=True):
-    """Zweite Aufgabe für App-Kacheln: App beim Anmelden starten und/oder Absturz-Wächter."""
+    """Zweite Aufgabe für App-Tasks: App beim Anmelden starten und/oder Absturz-Wächter."""
     triggers = ""
     if t.get("app_logon"):
         triggers += LOGON % "PT30S"
@@ -731,7 +770,7 @@ def app_task_xml(t, enabled=True):
         start = (datetime.datetime.now().replace(second=0, microsecond=0) + datetime.timedelta(minutes=1)).isoformat()
         triggers += (f"<TimeTrigger><Repetition><Interval>PT5M</Interval><StopAtDurationEnd>false</StopAtDurationEnd>"
                      f"</Repetition><StartBoundary>{start}</StartBoundary><Enabled>true</Enabled></TimeTrigger>")
-    desc = f"RepoPilot-Kachel „{t['name']}“ – hält die App am Laufen (Start bei Anmeldung / Wächter)."
+    desc = f"UpKeep-Task „{t['name']}“ – hält die App am Laufen (Start bei Anmeldung / Wächter)."
     return _task_xml(triggers, f'--headless cmd.exe /c "{bat_path(t)}" ensure', desc, enabled)
 
 
@@ -769,6 +808,7 @@ def delete_task(t, remove_files=False):
             run_cmd(["schtasks", "/Delete", "/TN", t[key], "/F"])
     if remove_files:
         for p in (bat_path(t), status_path(t), app_json_path(t), pid_path(t),
+                  os.path.join(TASK_DIR, f"{t['id']}.release.json"), os.path.join(TASK_DIR, f"{t['id']}.state"),
                   os.path.join(TASK_DIR, f"{t['id']}.xml"), os.path.join(TASK_DIR, f"{t['id']}-app.xml")):
             try:
                 os.remove(p)
@@ -789,7 +829,7 @@ def run_task_now(t):
 
 
 def run_bat(t, arg="", wait=True):
-    """Führt die .bat der Kachel direkt aus (ohne Aufgabenplanung)."""
+    """Führt die .bat des Tasks direkt aus (ohne Aufgabenplanung)."""
     write_bat(t)
     args = ["cmd.exe", "/c", bat_path(t)] + ([arg] if arg else [])
     if wait:
@@ -799,7 +839,7 @@ def run_bat(t, arg="", wait=True):
 
 
 def query_tasks():
-    """{kachel_id bzw. kachel_id-app: {"state", "next" (datetime|None), "result"}} aller RepoPilot-Aufgaben."""
+    """{kachel_id bzw. kachel_id-app: {"state", "next" (datetime|None), "result"}} aller UpKeep-Aufgaben."""
     ps = ("Get-ScheduledTask -TaskPath '\\" + TASK_FOLDER + "\\' -ErrorAction SilentlyContinue | ForEach-Object { "
           "$i = $_ | Get-ScheduledTaskInfo; $n = ''; if ($i.NextRunTime) { $n = $i.NextRunTime.ToString('s') }; "
           "'{0}|{1}|{2}|{3}' -f $_.TaskName, $_.State, $i.LastTaskResult, $n }")
@@ -825,7 +865,7 @@ def read_status(t):
     p = status_path(t)
     try:
         mtime = os.path.getmtime(p)
-        with open(p, "r", encoding="utf-8", errors="replace") as f:
+        with open(p, "r", encoding="utf-8-sig", errors="replace") as f:
             raw = f.read().strip()
     except OSError:
         return None
@@ -852,7 +892,7 @@ def _pid_alive(pid, filetime):
 
 
 def app_status(t):
-    """(läuft?, pid) der App einer Kachel – über die PID-Datei oder den Prozessnamen."""
+    """(läuft?, pid) der App eines Tasks – über die PID-Datei oder den Prozessnamen."""
     try:
         with open(pid_path(t), "r", encoding="ascii") as f:
             pid, _, ft = f.read().strip().partition(";")
@@ -873,6 +913,317 @@ def app_status(t):
                 except ValueError:
                     return True, None
     return False, None
+
+
+# --------------------------------------------------------------------------- GitHub-Releases
+#
+# Release-Tasks laden eine Datei (meist .zip) aus einem GitHub-Release, z. B. einem
+# "dev-build", entpacken sie und ersetzen im Hauptordner NUR die Dateien/Ordner, die
+# du beim Scannen angehakt hast. Nicht angehakte Einträge bleiben unverändert (sie
+# werden nur angelegt, wenn sie noch fehlen). Dateien, die gar nicht im Release
+# stecken (Einstellungen, Cookies, Logs …), werden nie angefasst.
+
+USER_DATA_EXT = {".json", ".ini", ".cfg", ".conf", ".yaml", ".yml", ".toml", ".jar", ".db", ".sqlite",
+                 ".sqlite3", ".env", ".dat", ".log"}
+
+
+def parse_github_url(text):
+    """github.com/owner/repo[/releases[/tag/x|/latest]] → {"repo", "release", "tag"} oder None."""
+    m = re.search(r"github\.com[/:]([^/\s]+)/([^/\s?#]+)(.*)", (text or "").strip(), re.I)
+    if not m:
+        return None
+    owner, repo, rest = m.groups()
+    repo = repo[:-4] if repo.lower().endswith(".git") else repo
+    rm = re.match(r"/releases(?:/tag/([^/?#]+)|/latest|/?)", rest or "")
+    tag = urllib.parse.unquote(rm.group(1)) if rm and rm.group(1) else ""
+    return {"repo": f"{owner}/{repo}", "release": bool(rm), "tag": tag}
+
+
+def gh_api(path):
+    req = urllib.request.Request("https://api.github.com/" + path,
+                                 headers={"User-Agent": APP_NAME, "Accept": "application/vnd.github+json"})
+    with urllib.request.urlopen(req, timeout=30) as r:
+        return json.load(r)
+
+
+def fetch_release(repo, tag=""):
+    return gh_api(f"repos/{repo}/releases/" + (f"tags/{urllib.parse.quote(tag)}" if tag else "latest"))
+
+
+def default_asset(assets):
+    def score(a):
+        n = a["name"].lower()
+        s = 0
+        s += 4 if re.search(r"win(dows|64|32)?\b|windows", n) else 0
+        s += 2 if n.endswith(".zip") else 1 if n.endswith(".exe") else 0
+        s += 1 if re.search(r"x64|amd64|x86_64", n) else 0
+        s -= 6 if re.search(r"linux|mac|darwin|osx|appimage|aarch64|arm64|\.tar|\.dmg|\.deb|\.rpm", n) else 0
+        return s
+    return max(assets, key=score) if assets else None
+
+
+def asset_regex(name):
+    """Muster, das die Datei auch bei Versionsnummern im Namen wiederfindet (App-1.2.3-win.zip)."""
+    return "^" + re.sub(r"\d+", r"\\d+", re.escape(name)) + "$"
+
+
+def download_file(url, dest, progress=None):
+    req = urllib.request.Request(url, headers={"User-Agent": APP_NAME})
+    with urllib.request.urlopen(req, timeout=60) as r, open(dest, "wb") as f:
+        total = int(r.headers.get("Content-Length") or 0)
+        done = 0
+        while True:
+            chunk = r.read(256 * 1024)
+            if not chunk:
+                break
+            f.write(chunk)
+            done += len(chunk)
+            if progress:
+                progress(done, total)
+
+
+def release_entries(file_path, asset_name):
+    """Inhalt der Release-Datei wie er im Hauptordner landet: [(rel_pfad, größe, ist_ordner)]."""
+    if not asset_name.lower().endswith(".zip"):
+        return [(asset_name, os.path.getsize(file_path), False)]
+    with zipfile.ZipFile(file_path) as z:
+        infos = [(i.filename.replace("\\", "/"), i.file_size, i.is_dir()) for i in z.infolist()]
+    names = [n for n, _, _ in infos if n.strip("/")]
+    tops = {n.split("/")[0] for n in names}
+    strip = ""
+    if len(tops) == 1:
+        top = next(iter(tops))
+        if all(n.startswith(top + "/") or n.rstrip("/") == top for n in names) and any("/" in n.rstrip("/") for n in names):
+            strip = top + "/"
+    out, dirs = {}, set()
+    for n, size, is_dir in infos:
+        if strip:
+            if not n.startswith(strip):
+                continue
+            n = n[len(strip):]
+        n = n.strip("/")
+        if not n:
+            continue
+        parts = n.split("/")
+        for i in range(1, len(parts)):
+            dirs.add("/".join(parts[:i]))
+        if is_dir:
+            dirs.add(n)
+        else:
+            out[n] = (n, size, False)
+    for d in dirs:
+        out.setdefault(d, (d, 0, True))
+    return sorted(out.values(), key=lambda e: e[0].lower())
+
+
+def is_kept(rel, keep):
+    rel = rel.replace("\\", "/").lower()
+    return any(rel == k.lower() or rel.startswith(k.lower().rstrip("/") + "/") for k in keep)
+
+
+RELUPD_PS1 = r'''# UpKeep – Release-Updater (automatisch erzeugt, wird bei jedem Start von UpKeep erneuert)
+# Lädt die gewählte Datei aus einem GitHub-Release und ersetzt im Hauptordner nur die ausgewählten Einträge.
+# Aufruf: relupd.ps1 -Config <kachel>.release.json [-Force]
+param(
+    [Parameter(Mandatory = $true)][string]$Config,
+    [switch]$Force
+)
+$ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
+[Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+$c = Get-Content -Raw -Encoding UTF8 -LiteralPath $Config | ConvertFrom-Json
+$utf8 = New-Object System.Text.UTF8Encoding $false
+foreach ($d in @((Split-Path -Parent $c.status_file), (Split-Path -Parent $c.state_file))) {
+    if (-not (Test-Path -LiteralPath $d)) { New-Item -ItemType Directory -Path $d -Force | Out-Null }
+}
+
+function Write-Log([string]$tag, [string]$msg) {
+    $line = '{0}  [{1}]  {2}: {3}' -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $tag, $c.name, $msg
+    try { [IO.File]::AppendAllText($c.log, $line + "`r`n", $utf8) } catch {}
+}
+function Set-Status([string]$status, [string]$msg) {
+    try { [IO.File]::WriteAllText($c.status_file, "$status;$msg", $utf8) } catch {}
+    Write-Log $status $msg
+}
+function Invoke-App([string]$action) {
+    if ($c.app) { & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $c.appctl -Config $c.app_json -Action $action }
+}
+
+# 1. Release abfragen
+$api = "https://api.github.com/repos/$($c.repo)/releases/" + $(if ($c.tag) { 'tags/' + [uri]::EscapeDataString($c.tag) } else { 'latest' })
+try {
+    $rel = Invoke-RestMethod -Uri $api -Headers @{ 'User-Agent' = 'UpKeep'; 'Accept' = 'application/vnd.github+json' } -TimeoutSec 60
+} catch {
+    Set-Status 'error' ('GitHub nicht erreichbar: ' + $_.Exception.Message); Invoke-App 'ensure'; exit 1
+}
+$asset = @($rel.assets | Where-Object { $_.name -eq $c.asset })[0]
+if (-not $asset -and $c.asset_regex) { $asset = @($rel.assets | Where-Object { $_.name -match $c.asset_regex })[0] }
+if (-not $asset) { Set-Status 'error' "Datei '$($c.asset)' nicht im Release gefunden"; Invoke-App 'ensure'; exit 1 }
+
+$stamp = "$($asset.id)|$($asset.updated_at)"
+$old = ''
+if (Test-Path -LiteralPath $c.state_file) { $old = ([string](Get-Content -Raw -LiteralPath $c.state_file)).Trim() }
+try { $relDate = ([datetime]$asset.updated_at).ToLocalTime().ToString('dd.MM.yyyy HH:mm') } catch { $relDate = "$($asset.updated_at)" }
+
+if ($stamp -eq $old -and -not $Force) {
+    if ($c.restart_always) { Invoke-App 'restart'; Set-Status 'ok' "Aktuell · Release vom $relDate · App neu gestartet" }
+    else { Invoke-App 'ensure'; Set-Status 'ok' "Aktuell · Release vom $relDate" }
+    exit 0
+}
+
+# 2. Herunterladen und entpacken
+$tmp = Join-Path $env:TEMP ('UpKeep_' + [guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Path $tmp | Out-Null
+try {
+    $file = Join-Path $tmp $asset.name
+    Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $file -Headers @{ 'User-Agent' = 'UpKeep' } -UseBasicParsing -TimeoutSec 900
+    $src = Join-Path $tmp 'x'
+    if ($asset.name -match '\.zip$') {
+        Add-Type -AssemblyName System.IO.Compression.FileSystem
+        [IO.Compression.ZipFile]::ExtractToDirectory($file, $src)
+        $items = @(Get-ChildItem -LiteralPath $src -Force)
+        if ($items.Count -eq 1 -and $items[0].PSIsContainer) { $src = $items[0].FullName }
+    } else {
+        New-Item -ItemType Directory -Path $src | Out-Null
+        Move-Item -LiteralPath $file -Destination $src
+    }
+
+    # 3. Plan: was wird ersetzt, was bleibt
+    $keep = @($c.keep | ForEach-Object { ([string]$_).Replace('/', '\').TrimEnd('\') } | Where-Object { $_ })
+    $known = @($c.known_top)
+    $plan = New-Object System.Collections.ArrayList
+    foreach ($f in @(Get-ChildItem -LiteralPath $src -Recurse -File -Force)) {
+        $rel = $f.FullName.Substring($src.Length).TrimStart('\')
+        $dst = Join-Path $c.dir $rel
+        $top = $rel.Split('\')[0]
+        $kept = $false
+        foreach ($k in $keep) { if ($rel -ieq $k -or $rel.StartsWith($k + '\', [StringComparison]::OrdinalIgnoreCase)) { $kept = $true; break } }
+        if ($kept) {
+            if (Test-Path -LiteralPath $dst) { $kind = 'keep' } else { $kind = 'create' }
+        } elseif (-not $c.new_files -and $known.Count -gt 0 -and -not ($known -contains $top)) {
+            $kind = 'skipnew'
+        } elseif (Test-Path -LiteralPath $dst) {
+            $kind = 'copy'
+        } else {
+            $kind = 'create'
+        }
+        [void]$plan.Add([pscustomobject]@{ Src = $f.FullName; Dst = $dst; Kind = $kind })
+    }
+    $todo = @($plan | Where-Object { $_.Kind -eq 'copy' -or $_.Kind -eq 'create' })
+
+    # 4. App beenden, Dateien ersetzen, App starten
+    if (-not (Test-Path -LiteralPath $c.dir)) { New-Item -ItemType Directory -Path $c.dir -Force | Out-Null }
+    Invoke-App 'stop'
+    $errs = 0
+    foreach ($p in $todo) {
+        $done = $false
+        for ($try = 0; $try -lt 5 -and -not $done; $try++) {
+            try {
+                $dd = Split-Path -Parent $p.Dst
+                if (-not (Test-Path -LiteralPath $dd)) { New-Item -ItemType Directory -Path $dd -Force | Out-Null }
+                Copy-Item -LiteralPath $p.Src -Destination $p.Dst -Force
+                $done = $true
+            } catch { Start-Sleep -Seconds 2 }
+        }
+        if (-not $done) { $errs++; Write-Log 'err' ('Datei gesperrt, nicht ersetzt: ' + $p.Dst) }
+    }
+    $nCopy = @($plan | Where-Object { $_.Kind -eq 'copy' }).Count
+    $nKeep = @($plan | Where-Object { $_.Kind -eq 'keep' }).Count
+    $nNew = @($plan | Where-Object { $_.Kind -eq 'create' }).Count
+    $nSkip = @($plan | Where-Object { $_.Kind -eq 'skipnew' }).Count
+    if ($errs -eq 0) { [IO.File]::WriteAllText($c.state_file, $stamp, $utf8) }
+
+    $parts = @()
+    if ($nCopy) { $parts += "$nCopy ersetzt" }
+    if ($nNew) { $parts += "$nNew neu angelegt" }
+    if ($nKeep) { $parts += "$nKeep behalten" }
+    if ($nSkip) { $parts += "$nSkip neue ignoriert" }
+    $msg = "Release vom $relDate installiert"
+    if ($parts.Count) { $msg += ' · ' + ($parts -join ', ') }
+    if ($c.app) { Invoke-App 'start'; $msg += ' · App neu gestartet' }
+    if ($errs) { Set-Status 'error' "$errs Datei(en) waren gesperrt – nächster Lauf versucht es erneut" }
+    else { Set-Status 'updated' $msg }
+} catch {
+    Set-Status 'error' ('Update fehlgeschlagen: ' + $_.Exception.Message)
+    Invoke-App 'ensure'
+    exit 1
+} finally {
+    Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue
+}
+exit 0
+'''
+
+
+def release_json_path(t):
+    return os.path.join(TASK_DIR, f"{t['id']}.release.json")
+
+
+def release_state_path(t):
+    return os.path.join(TASK_DIR, f"{t['id']}.state")
+
+
+RELUPD_PATH = os.path.join(TASK_DIR, "relupd.ps1")
+
+
+def bat_release_text(t):
+    name = bat_safe(t.get("name")) or "Task"
+    app = bool(t.get("app_enabled") and (t.get("app_cmd") or "").strip())
+    tag = t.get("release_tag") or "latest"
+    L = [
+        "@echo off",
+        f"rem UpKeep – automatisch erzeugt fuer den Release-Task \"{name}\".",
+        f"rem Quelle:     github.com/{t.get('release_repo')}  ·  Release: {tag}  ·  Datei: {t.get('release_asset')}",
+        f"rem Hauptordner: {t['path']}",
+        f"rem Plan: {schedule_text(t)}",
+        "rem Ersetzt werden nur die in UpKeep angehakten Eintraege. Alles andere im Hauptordner bleibt unangetastet.",
+        "rem Aufruf ohne Parameter = Update. Mit Parameter: force" + (" | start | stop | restart | ensure" if app else ""),
+        "rem Aenderungen bitte in UpKeep machen, diese Datei wird beim Speichern ueberschrieben.",
+        "chcp 65001 >nul",
+        "setlocal",
+        f'set "RP={CONFIG_DIR.replace("%", "%%")}"',
+        'if not exist "%RP%\\status" mkdir "%RP%\\status"',
+        f'set RELUPD=powershell -NoProfile -ExecutionPolicy Bypass -File "%RP%\\tasks\\relupd.ps1" '
+        f'-Config "%RP%\\tasks\\{t["id"]}.release.json"',
+    ]
+    if app:
+        L += [
+            f'set APPCTL=powershell -NoProfile -ExecutionPolicy Bypass -File "%RP%\\tasks\\appctl.ps1" '
+            f'-Config "%RP%\\tasks\\{t["id"]}.app.json" -Action',
+            'if /i "%~1"=="start" (%APPCTL% start & exit /b 0)',
+            'if /i "%~1"=="stop" (%APPCTL% stop & exit /b 0)',
+            'if /i "%~1"=="restart" (%APPCTL% restart & exit /b 0)',
+            'if /i "%~1"=="ensure" (%APPCTL% ensure & exit /b 0)',
+        ]
+    L += [
+        'if /i "%~1"=="force" (%RELUPD% -Force & exit /b)',
+        "%RELUPD%",
+        "exit /b %ERRORLEVEL%",
+        "",
+    ]
+    return "\r\n".join(L)
+
+
+def write_release_json(t):
+    cfg = {
+        "name": t.get("name") or "Task",
+        "repo": t.get("release_repo", ""),
+        "tag": t.get("release_tag", ""),
+        "asset": t.get("release_asset", ""),
+        "asset_regex": asset_regex(t.get("release_asset", "")) if t.get("release_asset") else "",
+        "dir": t["path"],
+        "keep": list(t.get("release_keep") or []),
+        "known_top": list(t.get("release_known") or []),
+        "new_files": bool(t.get("release_new", True)),
+        "state_file": release_state_path(t),
+        "status_file": status_path(t),
+        "log": LOG_PATH,
+        "app": bool(t.get("app_enabled") and (t.get("app_cmd") or "").strip()),
+        "appctl": APPCTL_PATH,
+        "app_json": app_json_path(t),
+        "restart_always": t.get("app_restart") == "always",
+    }
+    with open(release_json_path(t), "w", encoding="utf-8") as f:
+        json.dump(cfg, f, indent=2, ensure_ascii=False)
 
 
 # --------------------------------------------------------------------------- icon
@@ -1013,7 +1364,10 @@ class TileCard(ctk.CTkFrame):
         self.strip.configure(fg_color=t.get("color", ACCENT))
         self.name.configure(text=t.get("name") or "?")
         self.dot.configure(text_color=STATUS_COLORS.get(st, GRAY))
-        self.repo.configure(text=f"{os.path.basename(t['path'])}  ·  ⑂ {t.get('branch') or '?'}  ·  {ago(t.get('last_check'))}")
+        if t.get("source") == "release":
+            self.repo.configure(text=f"📦 {t.get('release_repo')}  ·  {t.get('release_tag') or 'latest'}  ·  {ago(t.get('last_check'))}")
+        else:
+            self.repo.configure(text=f"{os.path.basename(t['path'])}  ·  ⑂ {t.get('branch') or '?'}  ·  {ago(t.get('last_check'))}")
         self.sched.configure(text=f"  {schedule_text(t)}  ")
         color = STATUS_COLORS.get(st) if st in ("updated", "dirty", "diverged", "error") else None
         self.status.configure(text=t.get("last_msg", ""), text_color=color or ("#222", "#e6e6ee"))
@@ -1089,27 +1443,27 @@ class TileCard(ctk.CTkFrame):
             os.startfile(self.tile["path"])
 
     def open_web(self):
-        url = web_url(self.tile.get("remote", ""))
+        url = self.tile.get("release_url") if self.tile.get("source") == "release" else web_url(self.tile.get("remote", ""))
         if url:
             webbrowser.open(url)
         else:
             self.app.log(f"{self.tile['name']}: keine Web-URL für das Remote gefunden", "warn")
 
     def remove(self):
-        if messagebox.askyesno(APP_NAME, f"Kachel „{self.tile['name']}“ löschen?\n\n"
+        if messagebox.askyesno(APP_NAME, f"Task „{self.tile['name']}“ löschen?\n\n"
                                          "Der Repo-Ordner auf der Festplatte bleibt unangetastet."):
             self.app.remove_tile(self.tile)
 
 
 class TileEditor(ctk.CTkToplevel):
-    """Kachel bauen / bearbeiten: Repo + wann es aktualisiert wird + Autostart."""
+    """Task erstellen / bearbeiten: Repo + wann es aktualisiert wird + Autostart."""
 
     def __init__(self, app, tile=None):
         super().__init__(app)
         self.app = app
         self.existing = tile
         self.t = dict(tile) if tile else new_tile()
-        self.title("Kachel bearbeiten" if tile else "Neue Kachel bauen")
+        self.title("Task bearbeiten" if tile else "Neuen Task erstellen")
         self.geometry("640x780")
         self.minsize(560, 660)
         self.transient(app)
@@ -1128,19 +1482,28 @@ class TileEditor(ctk.CTkToplevel):
                          ).grid(row=r, column=0, sticky="ew", padx=16, pady=(16, 4))
             r += 1
 
-        ctk.CTkLabel(body, text="Kachel bearbeiten" if tile else "Neue Kachel bauen", anchor="w",
+        ctk.CTkLabel(body, text="Task bearbeiten" if tile else "Neuen Task erstellen", anchor="w",
                      font=ctk.CTkFont(family="Segoe UI", size=22, weight="bold")
                      ).grid(row=r, column=0, sticky="ew", padx=16, pady=(8, 0))
         r += 1
 
-        # 1. Repo
-        section("1   Repo")
-        rf = ctk.CTkFrame(body, fg_color="transparent")
-        rf.grid(row=r, column=0, sticky="ew", padx=16)
-        rf.grid_columnconfigure(0, weight=1)
+        # 1. Quelle
+        section("1   Quelle")
+        self.SOURCES = {"git": "Git-Repo (Quellcode)", "release": "GitHub-Release (fertige Dateien)"}
+        self.source = ctk.CTkSegmentedButton(body, values=list(self.SOURCES.values()), command=self._source_changed,
+                                             selected_color=ACCENT, selected_hover_color=ACCENT_HOVER, height=34)
+        self.source.set(self.SOURCES[self.t.get("source") or "git"])
+        self.source.grid(row=r, column=0, sticky="ew", padx=16)
         r += 1
-        self.path = ctk.CTkEntry(rf, placeholder_text="Ordner eines Git-Repos …", height=36)
-        if self.t["path"]:
+        self.src_row = r
+        r += 1
+        self.git_box = ctk.CTkFrame(body, fg_color="transparent")
+        self.git_box.grid_columnconfigure(0, weight=1)
+        rf = ctk.CTkFrame(self.git_box, fg_color="transparent")
+        rf.grid(row=0, column=0, sticky="ew")
+        rf.grid_columnconfigure(0, weight=1)
+        self.path = ctk.CTkEntry(rf, placeholder_text="Ordner eines Git-Repos – oder einen GitHub-Link einfügen", height=36)
+        if self.t["path"] and (self.t.get("source") or "git") == "git":
             self.path.insert(0, self.t["path"])
         self.path.grid(row=0, column=0, sticky="ew")
         self.path.bind("<FocusOut>", lambda e: self._update_hint())
@@ -1150,11 +1513,11 @@ class TileEditor(ctk.CTkToplevel):
                       ).grid(row=0, column=1, padx=(6, 0))
         ctk.CTkButton(rf, text="Klonen …", width=90, command=self._clone, **btn_style
                       ).grid(row=0, column=2, padx=(6, 0))
-        self.repo_hint = ctk.CTkLabel(body, text="", anchor="w", text_color=GRAY, font=ctk.CTkFont(size=11))
-        self.repo_hint.grid(row=r, column=0, sticky="ew", padx=18)
-        r += 1
+        self.repo_hint = ctk.CTkLabel(self.git_box, text="", anchor="w", text_color=GRAY, font=ctk.CTkFont(size=11))
+        self.repo_hint.grid(row=1, column=0, sticky="ew", padx=2)
+        self._build_release_box(body, btn_style)
 
-        section("Name der Kachel")
+        section("Name des Tasks")
         self.name = ctk.CTkEntry(body, placeholder_text="z. B. Mein Bot", height=36)
         if self.t["name"]:
             self.name.insert(0, self.t["name"])
@@ -1178,7 +1541,7 @@ class TileEditor(ctk.CTkToplevel):
                                           button_color=ACCENT, button_hover_color=ACCENT_HOVER)
         self.interval.set(interval_label(self.t["interval"]) if self.t["interval"] in INTERVALS.values() else "30 Min")
         self.interval.pack(side="left")
-        ctk.CTkLabel(self.f_interval, text="nach neuen Commits schauen", text_color=GRAY).pack(side="left", padx=8)
+        ctk.CTkLabel(self.f_interval, text="nach Updates schauen", text_color=GRAY).pack(side="left", padx=8)
 
         self.f_daily = ctk.CTkFrame(self.mode_box, fg_color="transparent")
         tr = ctk.CTkFrame(self.f_daily, fg_color="transparent")
@@ -1217,6 +1580,7 @@ class TileEditor(ctk.CTkToplevel):
                                    progress_color=ACCENT)
         (self.stash.select if self.t["autostash"] else self.stash.deselect)()
         self.stash.grid(row=r, column=0, sticky="w", padx=16, pady=(10, 0))
+        self.git_only = (self.post, self.stash)
         r += 1
 
         cf = ctk.CTkFrame(body, fg_color="transparent")
@@ -1235,7 +1599,7 @@ class TileEditor(ctk.CTkToplevel):
         # 4. App (Update-Service)
         section("4   App am Laufen halten (Update-Service)")
         self.app_on = ctk.CTkSwitch(body, progress_color=ACCENT, command=self._app_toggled,
-                                    text="Diese Kachel betreibt eine App:  beenden → updaten → neu starten")
+                                    text="Dieser Task betreibt eine App:  beenden → updaten → neu starten")
         (self.app_on.select if self.t["app_enabled"] else self.app_on.deselect)()
         self.app_on.grid(row=r, column=0, sticky="w", padx=16)
         r += 1
@@ -1302,7 +1666,7 @@ class TileEditor(ctk.CTkToplevel):
         ctk.CTkLabel(auto_box, justify="left", anchor="w", text_color=("#5b45e0", "#b9a8ff"),
                      font=ctk.CTkFont(size=11),
                      text="Erzeugt ein .bat-Skript und eine Windows-Aufgabe. Windows aktualisiert das Repo\n"
-                          "(und startet die App neu) selbst nach Plan – RepoPilot muss dafür nicht laufen.\n"
+                          "(und startet die App neu) selbst nach Plan – UpKeep muss dafür nicht laufen.\n"
                           "Aus = nur manuell per ⟳."
                      ).pack(anchor="w", padx=14, pady=(0, 12))
 
@@ -1313,7 +1677,10 @@ class TileEditor(ctk.CTkToplevel):
                       ).pack(side="right")
         ctk.CTkButton(foot, text="Abbrechen", width=110, height=38, fg_color="transparent", border_width=1,
                       text_color=("#333", "#ddd"), command=self.destroy).pack(side="right", padx=8)
+        self._source_changed(self.source.get())
         self._update_hint()
+        if self.t.get("source") == "release" and self.t.get("release_repo"):
+            self.after(300, self._load_release)
 
     # -- helpers
     def _focus(self):
@@ -1329,6 +1696,259 @@ class TileEditor(ctk.CTkToplevel):
             f.pack_forget()
         key = next(k for k, v in MODES.items() if v == label)
         {"interval": self.f_interval, "daily": self.f_daily, "startup": self.f_startup}[key].pack(fill="x")
+
+    # ---------------------------------------------------------------- Release
+    def _build_release_box(self, body, btn_style):
+        t = self.t
+        box = self.rel_box = ctk.CTkFrame(body, corner_radius=12, fg_color=("#ffffff", "#1b1c24"))
+        box.grid_columnconfigure(0, weight=1)
+        self.rel_data = None
+        self.rel_entries = None
+        self.rel_checked, self.rel_open = {}, set()
+        self.rel_tmp = None
+
+        ur = ctk.CTkFrame(box, fg_color="transparent")
+        ur.grid(row=0, column=0, sticky="ew", padx=14, pady=(12, 0))
+        ur.grid_columnconfigure(0, weight=1)
+        self.rel_url = ctk.CTkEntry(ur, height=34, placeholder_text="Release-Link, z. B. https://github.com/user/app/releases/tag/dev-build")
+        if t.get("release_url"):
+            self.rel_url.insert(0, t["release_url"])
+        self.rel_url.grid(row=0, column=0, sticky="ew")
+        self.rel_url.bind("<Return>", lambda e: self._load_release())
+        ctk.CTkButton(ur, text="Laden", width=80, command=self._load_release, **btn_style).grid(row=0, column=1, padx=(6, 0))
+        self.rel_info = ctk.CTkLabel(box, text="Link einfügen und „Laden“ klicken (leerer Tag = immer das neueste Release)",
+                                     anchor="w", justify="left", text_color=GRAY, font=ctk.CTkFont(size=11))
+        self.rel_info.grid(row=1, column=0, sticky="ew", padx=16, pady=(2, 0))
+
+        ar = ctk.CTkFrame(box, fg_color="transparent")
+        ar.grid(row=2, column=0, sticky="ew", padx=14, pady=(8, 0))
+        ctk.CTkLabel(ar, text="Datei", width=110, anchor="w").pack(side="left")
+        self.rel_asset = ctk.CTkOptionMenu(ar, values=["—"], dynamic_resizing=False, width=360,
+                                           button_color=ACCENT, button_hover_color=ACCENT_HOVER,
+                                           command=lambda v: self._asset_changed())
+        self.rel_asset.set(t.get("release_asset") or "—")
+        self.rel_asset.pack(side="left", fill="x", expand=True)
+
+        ctk.CTkLabel(box, text="Hauptordner auf deinem PC (hier liegt bzw. landet die App)", anchor="w").grid(
+            row=3, column=0, sticky="ew", padx=14, pady=(12, 2))
+        dr = ctk.CTkFrame(box, fg_color="transparent")
+        dr.grid(row=4, column=0, sticky="ew", padx=14)
+        dr.grid_columnconfigure(0, weight=1)
+        self.rel_dir = ctk.CTkEntry(dr, height=34, placeholder_text=r"z. B. C:\Tools\Twitch Drops Miner")
+        if t.get("source") == "release" and t.get("path"):
+            self.rel_dir.insert(0, t["path"])
+        self.rel_dir.grid(row=0, column=0, sticky="ew")
+        ctk.CTkButton(dr, text="Ordner …", width=90, command=self._pick_main_folder, **btn_style).grid(row=0, column=1, padx=(6, 0))
+
+        sr = ctk.CTkFrame(box, fg_color="transparent")
+        sr.grid(row=5, column=0, sticky="ew", padx=14, pady=(12, 0))
+        self.rel_scan_btn = ctk.CTkButton(sr, text="🔍  Inhalt scannen", width=150, fg_color=ACCENT, hover_color=ACCENT_HOVER,
+                                          command=self._scan_release)
+        self.rel_scan_btn.pack(side="left")
+        self.rel_scan_lbl = ctk.CTkLabel(sr, text="", text_color=GRAY, font=ctk.CTkFont(size=11), anchor="w")
+        self.rel_scan_lbl.pack(side="left", padx=10)
+        if t.get("source") == "release" and t.get("release_keep"):
+            self.rel_scan_lbl.configure(text=f"{len(t['release_keep'])} Eintrag/Einträge bleiben unverändert · neu scannen zum Ändern")
+
+        self.rel_tree = ctk.CTkScrollableFrame(box, height=200, fg_color=("#f4f4f8", "#15161c"), corner_radius=10)
+        self.rel_tree_row = 6
+        self.rel_legend = ctk.CTkLabel(
+            box, anchor="w", justify="left", text_color=GRAY, font=ctk.CTkFont(size=11),
+            text="☑ angehakt = wird bei jedem Update ersetzt     ☐ nicht angehakt = bleibt, wie es ist (wird nur angelegt, wenn es fehlt)\n"
+                 "Dateien, die gar nicht im Release sind (Einstellungen, Cookies, Logs …), werden nie angefasst.")
+        self.rel_legend.grid(row=7, column=0, sticky="ew", padx=16, pady=(6, 0))
+        self.rel_new = ctk.CTkSwitch(box, text="Neue Dateien/Ordner aus künftigen Releases automatisch übernehmen",
+                                     progress_color=ACCENT)
+        (self.rel_new.select if t.get("release_new", True) else self.rel_new.deselect)()
+        self.rel_new.grid(row=8, column=0, sticky="w", padx=14, pady=(8, 14))
+
+    def _source_changed(self, label):
+        src = next(k for k, v in self.SOURCES.items() if v == label)
+        self.git_box.grid_forget()
+        self.rel_box.grid_forget()
+        box = self.rel_box if src == "release" else self.git_box
+        box.grid(row=self.src_row, column=0, sticky="ew", padx=16, pady=(8, 0))
+        for w in self.git_only:
+            (w.grid_remove if src == "release" else w.grid)()
+
+    def _load_release(self):
+        gh = parse_github_url(self.rel_url.get())
+        if not gh:
+            self.rel_info.configure(text="✗ Kein GitHub-Link erkannt", text_color=STATUS_COLORS["error"])
+            return
+        self.rel_info.configure(text="Lade Release-Infos …", text_color=STATUS_COLORS["checking"])
+
+        def work():
+            try:
+                data, err = fetch_release(gh["repo"], gh["tag"]), None
+            except Exception as e:  # noqa: BLE001
+                data, err = None, str(e)
+
+            def done():
+                if not self.winfo_exists():
+                    return
+                if err:
+                    hint = " – gibt es dieses Release?" if "404" in err else ""
+                    self.rel_info.configure(text=f"✗ {err}{hint}", text_color=STATUS_COLORS["error"])
+                    return
+                self.rel_data = dict(data, _repo=gh["repo"], _tag=gh["tag"])
+                assets = [a for a in data.get("assets", [])]
+                when = (data.get("published_at") or "")[:10]
+                self.rel_info.configure(
+                    text=f"✓ {gh['repo']} · {data.get('name') or data.get('tag_name')} ({data.get('tag_name')}) · "
+                         f"{len(assets)} Datei(en) · {when}", text_color=STATUS_COLORS["ok"])
+                names = [a["name"] for a in assets] or ["—"]
+                self.rel_asset.configure(values=names)
+                cur = self.t.get("release_asset")
+                pick = cur if cur in names else (default_asset(assets) or {}).get("name", names[0])
+                self.rel_asset.set(pick)
+                if not self.name.get().strip():
+                    self.name.insert(0, gh["repo"].split("/")[1])
+            self.app.q.put(("call", done))
+        threading.Thread(target=work, daemon=True).start()
+
+    def _asset_changed(self):
+        self.rel_entries = None
+        self.rel_tree.grid_forget()
+        self.rel_scan_lbl.configure(text="Datei geändert – bitte neu scannen")
+
+    def _pick_main_folder(self):
+        p = filedialog.askdirectory(parent=self, title="Hauptordner der App wählen (oder leeren Ordner für Neuinstallation)")
+        if p:
+            self.rel_dir.delete(0, "end")
+            self.rel_dir.insert(0, os.path.normpath(p))
+
+    def _scan_release(self):
+        if not self.rel_data:
+            self.rel_scan_lbl.configure(text="Erst den Release-Link laden", text_color=STATUS_COLORS["dirty"])
+            return
+        asset = next((a for a in self.rel_data.get("assets", []) if a["name"] == self.rel_asset.get()), None)
+        if not asset:
+            self.rel_scan_lbl.configure(text="Bitte eine Datei auswählen", text_color=STATUS_COLORS["dirty"])
+            return
+        self.rel_scan_btn.configure(state="disabled")
+        tmpdir = tempfile.mkdtemp(prefix="UpKeep_scan_")
+        dest = os.path.join(tmpdir, asset["name"])
+
+        def progress(done, total):
+            pct = f"{done * 100 // total} %" if total else f"{done // 1048576} MB"
+            self.app.q.put(("call", lambda: self.winfo_exists() and self.rel_scan_lbl.configure(
+                text=f"Lade {asset['name']} … {pct}", text_color=STATUS_COLORS["checking"])))
+
+        def work():
+            try:
+                download_file(asset["browser_download_url"], dest, progress)
+                entries, err = release_entries(dest, asset["name"]), None
+            except Exception as e:  # noqa: BLE001
+                entries, err = None, str(e)
+            shutil.rmtree(tmpdir, ignore_errors=True)
+
+            def done():
+                if not self.winfo_exists():
+                    return
+                self.rel_scan_btn.configure(state="normal")
+                if err:
+                    self.rel_scan_lbl.configure(text=f"✗ {err}", text_color=STATUS_COLORS["error"])
+                    return
+                self._show_entries(entries)
+            self.app.q.put(("call", done))
+        threading.Thread(target=work, daemon=True).start()
+
+    def _show_entries(self, entries):
+        self.rel_entries = {e[0]: e for e in entries}
+        main = self.rel_dir.get().strip()
+        prev_keep = self.t.get("release_keep") if self.t.get("release_asset") == self.rel_asset.get() else None
+        self.rel_checked = {}
+        for rel, size, is_dir in entries:
+            if prev_keep is not None and prev_keep:
+                self.rel_checked[rel] = not is_kept(rel, prev_keep)
+            else:
+                exists = bool(main) and os.path.exists(os.path.join(main, rel))
+                self.rel_checked[rel] = not (exists and not is_dir and os.path.splitext(rel)[1].lower() in USER_DATA_EXT)
+        self.rel_open = {rel for rel, _, d in entries if d and "/" not in rel} if len(entries) < 80 else set()
+        # App-Startdatei vorschlagen
+        exes = sorted((r for r, _, d in entries if not d and r.lower().endswith(".exe")), key=lambda r: (r.count("/"), r))
+        if exes and not self.app_cmd.get().strip():
+            exe = exes[0].replace("/", "\\")
+            self.app_cmd.insert(0, f'"{exe}"' if " " in exe else exe)
+            if not self.app_proc.get().strip():
+                self.app_proc.insert(0, os.path.basename(exe))
+            if not self.app_on.get():
+                self.app_on.select()
+                self._app_toggled()
+        self.rel_tree.grid(row=self.rel_tree_row, column=0, sticky="ew", padx=14, pady=(10, 0))
+        self._render_tree()
+
+    def _children(self, parent):
+        depth = 0 if not parent else parent.count("/") + 1
+        pre = parent + "/" if parent else ""
+        kids = [e for r, e in self.rel_entries.items() if r.startswith(pre) and r.count("/") == depth]
+        return sorted(kids, key=lambda e: (not e[2], e[0].lower()))
+
+    def _render_tree(self):
+        for w in self.rel_tree.winfo_children():
+            w.destroy()
+        rows = 0
+
+        def add(parent):
+            nonlocal rows
+            for rel, size, is_dir in self._children(parent):
+                if rows >= 500:
+                    return
+                rows += 1
+                depth = rel.count("/")
+                row = ctk.CTkFrame(self.rel_tree, fg_color="transparent", height=26)
+                row.pack(fill="x")
+                ctk.CTkLabel(row, text="", width=8 + depth * 20).pack(side="left")
+                if is_dir:
+                    ctk.CTkButton(row, text="▾" if rel in self.rel_open else "▸", width=22, height=22,
+                                  fg_color="transparent", hover_color=("#e4e4ee", "#2a2c38"), text_color=GRAY,
+                                  command=lambda r=rel: self._toggle_open(r)).pack(side="left")
+                else:
+                    ctk.CTkLabel(row, text="", width=22).pack(side="left")
+                cb = ctk.CTkCheckBox(row, text=("📁 " if is_dir else "") + rel.split("/")[-1], checkbox_width=18,
+                                     checkbox_height=18, border_width=2, fg_color=ACCENT, hover_color=ACCENT_HOVER,
+                                     command=lambda r=rel: self._toggle_check(r))
+                (cb.select if self.rel_checked.get(rel, True) else cb.deselect)()
+                cb.pack(side="left", padx=(2, 0))
+                if not is_dir:
+                    ctk.CTkLabel(row, text=f"{size / 1048576:.1f} MB" if size >= 1048576 else f"{max(1, size // 1024)} KB",
+                                 text_color=GRAY, font=ctk.CTkFont(size=11)).pack(side="right", padx=8)
+                if is_dir and rel in self.rel_open:
+                    add(rel)
+        add("")
+        keep = self._keep_list()
+        total = sum(1 for e in self.rel_entries.values() if not e[2])
+        self.rel_scan_lbl.configure(
+            text=f"{total} Datei(en) im Release · {len(keep)} Eintrag/Einträge bleiben unverändert",
+            text_color=STATUS_COLORS["ok"])
+
+    def _toggle_open(self, rel):
+        self.rel_open ^= {rel}
+        self._render_tree()
+
+    def _toggle_check(self, rel):
+        val = not self.rel_checked.get(rel, True)
+        for r in self.rel_entries:
+            if r == rel or r.startswith(rel + "/"):
+                self.rel_checked[r] = val
+        if val:  # Eltern müssen mit ersetzt werden, sonst greift deren "behalten"
+            parts = rel.split("/")
+            for i in range(1, len(parts)):
+                self.rel_checked["/".join(parts[:i])] = True
+        self._render_tree()
+
+    def _keep_list(self):
+        keep = []
+
+        def walk(parent):
+            for rel, _, is_dir in self._children(parent):
+                if not self.rel_checked.get(rel, True):
+                    keep.append(rel)
+                elif is_dir:
+                    walk(rel)
+        walk("")
+        return keep
 
     def _app_toggled(self):
         if self.app_on.get():
@@ -1380,6 +2000,21 @@ class TileEditor(ctk.CTkToplevel):
 
     def _update_hint(self):
         p = self.path.get().strip()
+        gh = parse_github_url(p) if "github.com" in p.lower() else None
+        if gh and gh["release"]:
+            # Release-Link ins Repo-Feld eingefügt → automatisch auf Release umschalten
+            self.path.delete(0, "end")
+            self.source.set(self.SOURCES["release"])
+            self._source_changed(self.SOURCES["release"])
+            self.rel_url.delete(0, "end")
+            self.rel_url.insert(0, p)
+            self._load_release()
+            return
+        if gh:
+            self._pending_url = p
+            self.repo_hint.configure(text="GitHub-Link erkannt → „Klonen …“ klicken, um das Repo herunterzuladen",
+                                     text_color=STATUS_COLORS["updated"])
+            return
         if not p:
             self.repo_hint.configure(text="Wähle einen vorhandenen Repo-Ordner oder klone eins per URL.",
                                      text_color=GRAY)
@@ -1397,9 +2032,14 @@ class TileEditor(ctk.CTkToplevel):
             self._set_path(os.path.normpath(p))
 
     def _clone(self):
-        dlg = ctk.CTkInputDialog(title="Repo klonen", text="GitHub-URL (https://github.com/user/repo):",
-                                 button_fg_color=ACCENT, button_hover_color=ACCENT_HOVER)
-        url = (dlg.get_input() or "").strip()
+        url = getattr(self, "_pending_url", "")
+        if not url:
+            dlg = ctk.CTkInputDialog(title="Repo klonen", text="GitHub-URL (https://github.com/user/repo):",
+                                     button_fg_color=ACCENT, button_hover_color=ACCENT_HOVER)
+            url = (dlg.get_input() or "").strip()
+        self._pending_url = ""
+        if url:
+            self.path.delete(0, "end")
         if not url:
             return
         root = filedialog.askdirectory(parent=self, title="Wohin klonen?",
@@ -1436,11 +2076,43 @@ class TileEditor(ctk.CTkToplevel):
         threading.Thread(target=work, daemon=True).start()
 
     def save(self):
-        p = self.path.get().strip()
-        info = inspect_repo(p) if p and os.path.isdir(p) else None
-        if not info:
-            messagebox.showwarning(APP_NAME, "Bitte einen gültigen Git-Repo-Ordner wählen.", parent=self)
-            return
+        src = next(k for k, v in self.SOURCES.items() if v == self.source.get())
+        if src == "release":
+            if not self.rel_data:
+                messagebox.showwarning(APP_NAME, "Bitte zuerst den Release-Link laden.", parent=self)
+                return
+            asset = self.rel_asset.get()
+            if not asset or asset == "—":
+                messagebox.showwarning(APP_NAME, "Bitte die Datei aus dem Release auswählen.", parent=self)
+                return
+            folder = self.rel_dir.get().strip()
+            if not folder:
+                messagebox.showwarning(APP_NAME, "Bitte den Hauptordner auf deinem PC angeben.", parent=self)
+                return
+            folder = os.path.normpath(os.path.abspath(folder))
+            try:
+                os.makedirs(folder, exist_ok=True)
+            except OSError as e:
+                messagebox.showwarning(APP_NAME, f"Ordner kann nicht angelegt werden:\n{e}", parent=self)
+                return
+            repo, tag = self.rel_data["_repo"], self.rel_data["_tag"]
+            info = {"path": folder, "remote": "", "branch": tag or "latest", "name": repo.split("/")[1]}
+            changed_asset = self.t.get("release_asset") != asset or self.t.get("release_repo") != repo
+            self.t.update(source="release", release_url=self.rel_data.get("html_url") or self.rel_url.get().strip(),
+                          release_repo=repo, release_tag=tag, release_asset=asset, release_new=bool(self.rel_new.get()))
+            if self.rel_entries is not None:
+                self.t["release_keep"] = self._keep_list()
+                self.t["release_known"] = sorted({r.split("/")[0] for r in self.rel_entries})
+            elif changed_asset:
+                self.t["release_keep"], self.t["release_known"] = [], []
+        else:
+            p = self.path.get().strip()
+            info = inspect_repo(p) if p and os.path.isdir(p) else None
+            if not info:
+                messagebox.showwarning(APP_NAME, "Bitte einen gültigen Git-Repo-Ordner wählen.", parent=self)
+                return
+            self.t["source"] = "git"
+            changed_asset = False
         mode = next(k for k, v in MODES.items() if v == self.mode.get())
         if mode == "daily":
             hm = parse_time(self.time.get())
@@ -1470,21 +2142,28 @@ class TileEditor(ctk.CTkToplevel):
                       app_proc=self.app_proc.get().strip(), app_grace=grace)
         if not self.existing or os.path.normcase(self.existing["path"]) != os.path.normcase(info["path"]):
             self.t.update(last_status="idle", last_msg="Noch nicht geprüft", last_check=0, commit="")
-        self.t.update(path=info["path"], remote=info["remote"], branch=info["branch"],
+        self.t.update(path=info["path"], remote=info["remote"] or self.t.get("remote", ""), branch=info["branch"],
                       name=self.name.get().strip() or info["name"], mode=mode, color=self.color,
                       post_cmd=self.post.get().strip(), autostash=bool(self.stash.get()),
                       autostart=bool(self.autostart.get()))
         if self.existing:
             self.existing.update(self.t)
             self.app.tile_changed(self.existing, rerender=True)
+            tile = self.existing
         else:
             self.app.add_tiles([self.t])
+            tile = self.t
+        if src == "release" and (not os.path.exists(release_state_path(tile)) or changed_asset):
+            # Erstinstallation bzw. neue Datei: gleich einmal ausführen
+            self.app.log(f"{tile['name']}: lade Release und installiere in {tile['path']} …", "info")
+            self.app.after(2500, lambda: self.app.run_tile(tile, manual=True, force=True))
         self.destroy()
 
 
 class App(ctk.CTk):
     def __init__(self, server_socket, start_minimized=False):
         super().__init__()
+        migrated = migrate_legacy()
         self.cfg = load_config()
         self.q = queue.Queue()
         self.pool = ThreadPoolExecutor(max_workers=4)
@@ -1510,7 +2189,7 @@ class App(ctk.CTk):
         self.render_tiles()
         self._migrate_run_key()
         for t in self.cfg["tiles"]:
-            if t["autostart"] or t.get("app_enabled"):
+            if t["autostart"] or t.get("app_enabled") or t.get("source") == "release":
                 try:
                     write_bat(t)   # Skripte immer auf aktuellem Stand halten
                 except OSError:
@@ -1523,8 +2202,10 @@ class App(ctk.CTk):
         self.after(150, self._poll)
         self.after(1000, self._tick)
 
+        if migrated:
+            self.log(f"Einstellungen von {LEGACY_NAME} übernommen – Windows-Aufgaben werden unter „{APP_NAME}“ neu eingetragen", "info")
         n_auto = sum(1 for t in self.cfg["tiles"] if t["autostart"])
-        self.log(f"{APP_NAME} {APP_VERSION} gestartet – {len(self.cfg['tiles'])} Kachel(n), "
+        self.log(f"{APP_NAME} {APP_VERSION} gestartet – {len(self.cfg['tiles'])} Task(s), "
                  f"{n_auto} als Windows-Aufgabe", "info")
         if git(None, "--version", timeout=10)[0] != 0:
             self.log("Git wurde nicht gefunden! Bitte Git für Windows installieren: https://git-scm.com", "err")
@@ -1548,12 +2229,12 @@ class App(ctk.CTk):
         tb = ctk.CTkFrame(brand, fg_color="transparent")
         tb.pack(side="left", padx=12)
         ctk.CTkLabel(tb, text=APP_NAME, font=ctk.CTkFont(family="Segoe UI", size=22, weight="bold")).pack(anchor="w")
-        ctk.CTkLabel(tb, text="Repos auf Autopilot", text_color=GRAY, font=ctk.CTkFont(size=12)).pack(anchor="w")
+        ctk.CTkLabel(tb, text="Apps aktuell & am Laufen", text_color=GRAY, font=ctk.CTkFont(size=12)).pack(anchor="w")
 
         self.stats = ctk.CTkLabel(side, text="", text_color=GRAY, font=ctk.CTkFont(size=12), anchor="w", justify="left")
         self.stats.grid(row=1, column=0, padx=22, pady=(10, 14), sticky="w")
 
-        ctk.CTkButton(side, text="＋   Neue Kachel bauen", height=44, corner_radius=10,
+        ctk.CTkButton(side, text="＋   Neuen Task erstellen", height=44, corner_radius=10,
                       fg_color=ACCENT, hover_color=ACCENT_HOVER,
                       font=ctk.CTkFont(family="Segoe UI", size=14, weight="bold"),
                       command=lambda: TileEditor(self)).grid(row=2, column=0, padx=18, pady=(0, 10), sticky="ew")
@@ -1568,8 +2249,8 @@ class App(ctk.CTk):
 
         self.btn_all = side_btn(3, "⟳   Alle jetzt updaten", lambda: self.run_all(manual=True))
         side_btn(4, "⌕   Ordner scannen", self.scan_dialog)
-        side_btn(5, "⇩   Kacheln exportieren", self.export_tiles)
-        side_btn(6, "⇪   Kacheln importieren", self.import_tiles)
+        side_btn(5, "⇩   Tasks exportieren", self.export_tiles)
+        side_btn(6, "⇪   Tasks importieren", self.import_tiles)
         side_btn(7, "🪟   Aufgabenplanung öffnen", lambda: subprocess.Popen(["mmc.exe", "taskschd.msc"]))
 
         ctk.CTkLabel(side, text="EINSTELLUNGEN", text_color=GRAY, font=ctk.CTkFont(size=11, weight="bold"),
@@ -1598,7 +2279,7 @@ class App(ctk.CTk):
 
         header = ctk.CTkFrame(main, fg_color="transparent")
         header.grid(row=0, column=0, sticky="ew", pady=(0, 12))
-        ctk.CTkLabel(header, text="Deine Kacheln", font=ctk.CTkFont(family="Segoe UI", size=24, weight="bold")
+        ctk.CTkLabel(header, text="Deine Tasks", font=ctk.CTkFont(family="Segoe UI", size=24, weight="bold")
                      ).pack(side="left")
         self.pill = ctk.CTkLabel(header, text="", height=28, corner_radius=14,
                                  font=ctk.CTkFont(family="Segoe UI", size=12, weight="bold"))
@@ -1628,13 +2309,13 @@ class App(ctk.CTk):
             box = ctk.CTkFrame(self.grid_area, corner_radius=16, fg_color=("#ffffff", "#1b1c24"))
             box.pack(fill="x", pady=40, padx=4)
             ctk.CTkLabel(box, text="🧩", font=ctk.CTkFont(size=44)).pack(pady=(30, 4))
-            ctk.CTkLabel(box, text="Bau deine erste Kachel",
+            ctk.CTkLabel(box, text="Erstelle deinen ersten Task",
                          font=ctk.CTkFont(family="Segoe UI", size=18, weight="bold")).pack()
-            ctk.CTkLabel(box, text="Eine Kachel = ein Repo + wann es aktualisiert wird.\n"
+            ctk.CTkLabel(box, text="Ein Task = eine Quelle (Git-Repo oder GitHub-Release) + wann aktualisiert wird.\n"
                                    "Trag sie in Windows ein – dann läuft das Update als .bat über die Aufgabenplanung,\n"
-                                   "ganz ohne dass RepoPilot offen sein muss.",
+                                   "ganz ohne dass UpKeep offen sein muss.",
                          text_color=GRAY, justify="center").pack(pady=(6, 14))
-            ctk.CTkButton(box, text="＋  Neue Kachel bauen", fg_color=ACCENT, hover_color=ACCENT_HOVER, height=38,
+            ctk.CTkButton(box, text="＋  Neuen Task erstellen", fg_color=ACCENT, hover_color=ACCENT_HOVER, height=38,
                           command=lambda: TileEditor(self)).pack(pady=(0, 30))
         else:
             for t in sorted(self.cfg["tiles"], key=lambda t: t.get("name", "").lower()):
@@ -1662,7 +2343,7 @@ class App(ctk.CTk):
         n = st["count"] if st.get("date") == datetime.date.today().isoformat() else 0
         tiles = self.cfg["tiles"]
         auto = sum(1 for t in tiles if t["autostart"])
-        self.stats.configure(text=f"{len(tiles)} Kacheln · {auto} in Windows\n{n} Updates heute (aus der App)")
+        self.stats.configure(text=f"{len(tiles)} Tasks · {auto} in Windows\n{n} Updates heute (aus der App)")
         if self.cfg["paused"]:
             self.pill.configure(text="  ⏸  Pausiert  ", fg_color=("#fff4e0", "#3a2a10"), text_color="#f59e0b")
         elif auto:
@@ -1678,12 +2359,12 @@ class App(ctk.CTk):
         added = 0
         for t in tiles:
             if key(t) in known:
-                self.log(f"Kachel für {t['name']} mit diesem Plan gibt es schon", "warn")
+                self.log(f"Task für {t['name']} mit diesem Plan gibt es schon", "warn")
                 continue
             known.add(key(t))
             self.cfg["tiles"].append(t)
             added += 1
-            self.log(f"Kachel angelegt: {t['name']}  ·  {schedule_text(t)}", "ok")
+            self.log(f"Task angelegt: {t['name']}  ·  {schedule_text(t)}", "ok")
             if t["autostart"]:
                 self.sync_task(t)
         if added:
@@ -1706,12 +2387,12 @@ class App(ctk.CTk):
                                        self.q.put(("call", lambda: self.refresh_tasks()))))
         self.save()
         self.render_tiles()
-        self.log(f"Kachel gelöscht: {tile['name']}" + (" – Windows-Aufgabe und .bat entfernt" if snap.get("task") else ""),
+        self.log(f"Task gelöscht: {tile['name']}" + (" – Windows-Aufgabe und .bat entfernt" if snap.get("task") else ""),
                  "warn")
 
     # ------------------------------------------------------------------ Windows-Aufgaben
     def sync_task(self, tile):
-        """Trägt die Kachel als .bat + Windows-Aufgabe ein bzw. entfernt sie wieder."""
+        """Trägt den Task als .bat + Windows-Aufgabe ein bzw. entfernt sie wieder."""
         snap = dict(tile)
         paused = self.cfg["paused"]
 
@@ -1742,7 +2423,7 @@ class App(ctk.CTk):
                                 extra += " · App-Start bei Anmeldung" if snap.get("app_logon") else ""
                                 extra += " · Absturz-Wächter" if snap.get("app_watchdog") else ""
                         self.log(f"{live['name']}: als Windows-Aufgabe eingetragen ({schedule_text(live).strip()}){extra} "
-                                 f"→ läuft jetzt auch ohne RepoPilot", "ok")
+                                 f"→ läuft jetzt auch ohne UpKeep", "ok")
                     elif had:
                         self.log(f"{live['name']}: Windows-Aufgabe entfernt – nur noch manuell", "info")
                 self.refresh_tasks()
@@ -1797,6 +2478,12 @@ class App(ctk.CTk):
         self.pool.submit(job)
 
     def _migrate_run_key(self):
+        if autostart_value(LEGACY_NAME):
+            try:
+                remove_run_value(LEGACY_NAME)
+                self.log(f"Alter Autostart-Eintrag „{LEGACY_NAME}“ entfernt", "info")
+            except OSError:
+                pass
         if autostart_value():
             try:
                 set_autostart(False)
@@ -1813,7 +2500,9 @@ class App(ctk.CTk):
             status, msg, mtime = st
             self.running.pop(t["id"], None)
             t.update(last_status=status, last_msg=msg or status, last_check=mtime)
-            _, commit, _ = git(t["path"], "log", "-1", "--format=%h · %s · %an, %cr", timeout=15)
+            commit = ""
+            if t.get("source") != "release":
+                _, commit, _ = git(t["path"], "log", "-1", "--format=%h · %s · %an, %cr", timeout=15)
             if commit:
                 t["commit"] = commit
             tag = {"updated": "up", "ok": "ok", "error": "err", "dirty": "warn", "diverged": "warn"}.get(status, "info")
@@ -1851,7 +2540,7 @@ class App(ctk.CTk):
             APP_NAME, f"{len(infos)} neue Repo(s) gefunden:\n\n"
                       + "\n".join("• " + i["name"] for i in infos[:15])
                       + ("\n…" if len(infos) > 15 else "")
-                      + "\n\nAls Kacheln anlegen (alle 30 Min) und direkt als Windows-Aufgabe eintragen?\n\n"
+                      + "\n\nAls Tasks anlegen (alle 30 Min) und direkt als Windows-Aufgabe eintragen?\n\n"
                         "Ja = als Windows-Aufgabe   ·   Nein = nur anlegen")
         if auto is None:
             return
@@ -1861,9 +2550,9 @@ class App(ctk.CTk):
 
     def export_tiles(self):
         if not self.cfg["tiles"]:
-            self.log("Keine Kacheln zum Exportieren", "warn")
+            self.log("Keine Tasks zum Exportieren", "warn")
             return
-        p = filedialog.asksaveasfilename(title="Kacheln exportieren", defaultextension=".json",
+        p = filedialog.asksaveasfilename(title="Tasks exportieren", defaultextension=".json",
                                          initialfile="repopilot-kacheln.json", filetypes=[("JSON", "*.json")])
         if not p:
             return
@@ -1871,10 +2560,10 @@ class App(ctk.CTk):
                 "tiles": [{k: t[k] for k in TILE_EXPORT_KEYS} for t in self.cfg["tiles"]]}
         with open(p, "w", encoding="utf-8") as f:
             json.dump(data, f, indent=2, ensure_ascii=False)
-        self.log(f"{len(data['tiles'])} Kachel(n) exportiert → {p}", "ok")
+        self.log(f"{len(data['tiles'])} Task(s) exportiert → {p}", "ok")
 
     def import_tiles(self):
-        p = filedialog.askopenfilename(title="Kacheln importieren", filetypes=[("JSON", "*.json")])
+        p = filedialog.askopenfilename(title="Tasks importieren", filetypes=[("JSON", "*.json")])
         if not p:
             return
         try:
@@ -1887,7 +2576,7 @@ class App(ctk.CTk):
             return
         missing = [t["name"] for t in tiles if not os.path.isdir(t["path"])]
         n = self.add_tiles(tiles)
-        self.log(f"{n} Kachel(n) importiert", "ok")
+        self.log(f"{n} Task(s) importiert", "ok")
         if missing:
             self.log("Ordner fehlen auf diesem PC: " + ", ".join(missing), "warn")
 
@@ -1924,7 +2613,7 @@ class App(ctk.CTk):
             if manual or t["autostart"]:
                 self.run_tile(t, manual=manual)
 
-    def run_tile(self, tile, manual=False):
+    def run_tile(self, tile, manual=False, force=False):
         if tile["id"] in self.running:
             return
         self.running[tile["id"]] = time.time()
@@ -1932,6 +2621,9 @@ class App(ctk.CTk):
         if card:
             card.set_checking()
         snapshot = dict(tile)
+        if force:
+            self.pool.submit(lambda: run_bat(snapshot, "force"))
+            return
         if tile["autostart"] and tile.get("task"):
             # über die echte Windows-Aufgabe laufen lassen – testet gleich die .bat mit
             def run_task():
@@ -1940,8 +2632,8 @@ class App(ctk.CTk):
                                                            "msg": "Windows-Aufgabe konnte nicht gestartet werden"}))
             self.task_pool.submit(run_task)
             return
-        if tile.get("app_enabled"):
-            # App-Kachel ohne Windows-Aufgabe: dieselbe .bat direkt ausführen (Ergebnis kommt über die Statusdatei)
+        if tile.get("app_enabled") or tile.get("source") == "release":
+            # App-/Release-Task ohne Windows-Aufgabe: dieselbe .bat direkt ausführen (Ergebnis kommt über die Statusdatei)
             self.pool.submit(lambda: run_bat(snapshot))
             return
 
@@ -2050,7 +2742,7 @@ class App(ctk.CTk):
     def _start_tray(self):
         try:
             menu = pystray.Menu(
-                pystray.MenuItem("RepoPilot öffnen", lambda: self.q.put(("show",)), default=True),
+                pystray.MenuItem("UpKeep öffnen", lambda: self.q.put(("show",)), default=True),
                 pystray.MenuItem("Alle jetzt updaten", lambda: self.q.put(("run",))),
                 pystray.Menu.SEPARATOR,
                 pystray.MenuItem("Beenden", lambda: self.q.put(("quit",))),

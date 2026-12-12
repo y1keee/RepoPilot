@@ -1,58 +1,59 @@
-# RepoPilot – Update-Service für deine 24/7-Apps
+# UpKeep – hält deine 24/7-Apps aktuell und am Laufen
 
-Du hast eine App (Bot, Server, Tool …), die rund um die Uhr laufen soll und aus einem Git-Repo kommt?
-RepoPilot macht daraus einen **Update-Service**, ganz ohne dass RepoPilot selbst laufen muss:
+Du hast eine App (Bot, Miner, Server, Tool …), die rund um die Uhr laufen soll und von GitHub kommt?
+UpKeep macht daraus einen **Update-Service**, und zwar ohne dass UpKeep selbst offen sein muss:
 
-> **22:00 Uhr** → App sauber beenden → `git pull` (+ optional `npm install` / Build) → App wieder starten
+> **22:00 Uhr** → App sauber beenden → Update holen → nur das ersetzen, was du willst → App wieder starten
 
-Das erledigt eine **.bat**, die RepoPilot erzeugt und in die **Windows-Aufgabenplanung** einträgt.
+Das erledigt eine **.bat**, die UpKeep erzeugt und in die **Windows-Aufgabenplanung** einträgt.
 
-**[⬇ RepoPilot.exe herunterladen](https://github.com/y1keee/RepoPilot/releases/latest)**. Voraussetzung: [Git für Windows](https://git-scm.com)
+**[⬇ UpKeep.exe herunterladen](https://github.com/y1keee/UpKeep/releases/latest)**
 
-## So geht's
-1. **＋ Neue Kachel bauen** und das Repo wählen (vorhandener Ordner oder direkt per GitHub-URL klonen)
-2. **Wann** soll aktualisiert werden?
-   - **Täglich**: Uhrzeit + Wochentage, z. B. Mo–So um 22:00 (verpasste Termine holt Windows nach)
-   - **Intervall**: alle 5 Min bis 12 Std
-   - **Bei Anmeldung**: einmal nach dem Windows-Login
-3. **App am Laufen halten** (optional)
-   - Startbefehl, wird im Repo-Ordner ausgeführt: `python bot.py`, `npm start`, `MeineApp.exe` …
-   - Fenster: normal / minimiert / versteckt
-   - Neu starten: **nur bei Updates** oder **immer** zur geplanten Zeit
-   - **App bei Windows-Anmeldung starten**, damit sie nach einem Neustart wieder läuft
-   - **Absturz-Wächter**: prüft alle 5 Min und startet die App ggf. neu
-4. **„In Windows eintragen“** einschalten und speichern. Fertig, RepoPilot kannst du jetzt schließen.
+## Zwei Arten von Quellen
+| | **GitHub-Release** (fertige Dateien) | **Git-Repo** (Quellcode) |
+|---|---|---|
+| Beispiel | `github.com/DevilXD/TwitchDropsMiner/releases/tag/dev-build` | `github.com/user/mein-bot` |
+| Update | lädt die Release-Datei (.zip/.exe), entpackt sie | `git pull --ff-only` (+ optional Build-Befehl) |
+| Was wird ersetzt | **nur die Einträge, die du anhakst** | was sich im Repo geändert hat |
+| Voraussetzung | – | [Git für Windows](https://git-scm.com) |
+
+Einen GitHub-Link kannst du einfach einfügen. UpKeep erkennt, ob es ein Release oder ein Repo ist.
+
+## Neuen Task erstellen
+1. **Quelle:** Release-Link einfügen → **Laden** → Datei wählen (z. B. `…Windows.zip`). Oder: Repo-Ordner wählen bzw. klonen.
+2. **Hauptordner auf deinem PC:** Dort liegt die App bzw. dorthin wird sie installiert. Die .bat kennt diesen Ordner fest.
+3. **🔍 Inhalt scannen:** UpKeep zeigt dir alles, was im Release steckt, als Baum mit Haken:
+   - ☑ **angehakt**: wird bei jedem Update ersetzt
+   - ☐ **nicht angehakt**: bleibt, wie es ist (wird nur angelegt, wenn es fehlt)
+   - Dateien, die gar nicht im Release stecken (Einstellungen, Cookies, Logs …), werden **nie** angefasst.
+4. **Wann:** täglich um eine Uhrzeit (z. B. 22:00), im Intervall oder bei der Windows-Anmeldung
+5. **App am Laufen halten** (wird nach dem Scan automatisch vorgeschlagen):
+   Startbefehl · Fenster normal/minimiert/versteckt · neu starten nur bei Updates oder immer ·
+   **App bei Anmeldung starten** · **Absturz-Wächter** (alle 5 Min)
+6. **„In Windows eintragen“** → speichern. Beim ersten Speichern wird gleich installiert. Danach kannst du UpKeep schließen.
 
 ## Was die .bat zur geplanten Zeit macht
-1. `git fetch` und prüfen, ob es neue Commits gibt
-2. Keine Updates → App läuft einfach weiter (läuft sie nicht, wird sie gestartet)
-3. Updates da → **App beenden**: erst höflich (Fenster schließen), nach der Wartezeit hart
-4. `git pull --ff-only` → optional dein Nach-Update-Befehl → **App starten**
-5. Schlägt etwas fehl, wird die App trotzdem wieder gestartet. Dein Dienst bleibt nicht aus.
-
-Lokale Änderungen oder abweichende Stände werden **nie** überschrieben, sondern übersprungen (außer du schaltest Autostash ein).
+1. Prüfen, ob es eine neue Version gibt (Release: Datei-ID/Datum · Git: neue Commits)
+2. Nein → App läuft weiter (läuft sie nicht, wird sie gestartet)
+3. Ja → **App beenden**: erst höflich (Fenster schließen), nach der Wartezeit hart
+4. Update einspielen: nur ausgewählte Dateien bzw. `git pull`
+5. **App starten**. Auch wenn etwas schiefging, damit dein Dienst nicht ausfällt.
 
 ## Wo liegt was
 | | |
 |---|---|
-| Skripte | `%APPDATA%\RepoPilot\tasks\<id>.bat` (📄 auf der Kachel zeigt sie) |
-| App-Steuerung | `%APPDATA%\RepoPilot\tasks\appctl.ps1` |
-| Windows-Aufgaben | Aufgabenplanung → Ordner **RepoPilot** |
-| Log | `%APPDATA%\RepoPilot\activity.log` |
+| Skripte | `%APPDATA%\UpKeep\tasks\<id>.bat` (📄 auf dem Task zeigt sie) |
+| Helfer | `%APPDATA%\UpKeep\tasks\appctl.ps1` (App starten/stoppen) · `relupd.ps1` (Release-Update) |
+| Windows-Aufgaben | Aufgabenplanung → Ordner **UpKeep** |
+| Log | `%APPDATA%\UpKeep\activity.log` |
 
-Die .bat kannst du auch selbst aufrufen: `<id>.bat` = Update, `<id>.bat start | stop | restart | ensure` = App steuern.
-
-## Auf der Kachel
-⟳ jetzt updaten · ▶ ■ ↻ App starten/stoppen/neu starten · 📄 .bat zeigen · 🌐 GitHub · 📂 Ordner · ✎ bearbeiten · ✕ löschen
-
-Weitere Funktionen: Ordner scannen, Kacheln exportieren/importieren (JSON), alle Aufgaben pausieren.
+Die .bat kannst du auch selbst aufrufen: `<id>.bat` = Update · `force` = Release neu installieren · `start | stop | restart | ensure` = App steuern.
 
 ## Selbst bauen
 ```bat
 build.bat
 ```
-Das Skript legt eine venv an, installiert `customtkinter`, `pystray`, `pillow` und `pyinstaller` und erzeugt `dist\RepoPilot.exe`.
-RepoPilot vorher beenden, sonst ist die EXE gesperrt.
+Das Skript legt eine venv an, installiert `customtkinter`, `pystray`, `pillow` und `pyinstaller` und erzeugt `dist\UpKeep.exe`.
 
 ## Lizenz
 [MIT](LICENSE)
