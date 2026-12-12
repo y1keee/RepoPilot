@@ -44,7 +44,7 @@ import pystray
 from PIL import Image, ImageDraw
 
 APP_NAME = "UpKeep"
-APP_VERSION = "5.0.0"
+APP_VERSION = "5.0.1"
 CONFIG_DIR = os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), APP_NAME)
 CONFIG_PATH = os.path.join(CONFIG_DIR, "config.json")
 LOG_PATH = os.path.join(CONFIG_DIR, "activity.log")
@@ -1228,7 +1228,23 @@ def write_release_json(t):
 
 # --------------------------------------------------------------------------- icon
 
+def resource_path(rel):
+    base = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
+    return os.path.join(base, rel)
+
+
+ICON_PNG = os.path.join("assets", "upkeep.png")
+
+
 def make_icon(size=256):
+    p = resource_path(ICON_PNG)
+    if os.path.exists(p):
+        return Image.open(p).convert("RGBA").resize((size, size), Image.LANCZOS)
+    return _draw_icon(size)
+
+
+def _draw_icon(size=256):
+    """Ersatz-Icon, falls assets/upkeep.png fehlt."""
     grad = Image.new("RGBA", (size, size))
     gd = ImageDraw.Draw(grad)
     top, bottom = (124, 92, 255), (56, 189, 248)
@@ -1263,8 +1279,10 @@ def make_icon(size=256):
 
 def ensure_icon_file():
     os.makedirs(CONFIG_DIR, exist_ok=True)
-    if not os.path.exists(ICON_PATH):
-        make_icon().save(ICON_PATH, sizes=[(16, 16), (24, 24), (32, 32), (48, 48), (64, 64), (128, 128), (256, 256)])
+    try:
+        make_icon(256).save(ICON_PATH, sizes=[(16, 16), (24, 24), (32, 32), (48, 48), (64, 64), (128, 128), (256, 256)])
+    except OSError:
+        pass
     return ICON_PATH
 
 
@@ -2812,7 +2830,7 @@ class App(ctk.CTk):
 def main():
     if "--make-icon" in sys.argv:
         out = sys.argv[sys.argv.index("--make-icon") + 1]
-        make_icon().save(out, sizes=[(16, 16), (24, 24), (32, 32), (48, 48), (64, 64), (128, 128), (256, 256)])
+        make_icon(256).save(out, sizes=[(16, 16), (24, 24), (32, 32), (48, 48), (64, 64), (128, 128), (256, 256)])
         return
     server = claim_single_instance()
     if server is None:
