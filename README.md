@@ -42,10 +42,14 @@ Einen GitHub-Link kannst du einfach einfügen. UpKeep erkennt, ob es ein Release
 ## Wo liegt was
 | | |
 |---|---|
-| Skripte | `%APPDATA%\UpKeep\tasks\<id>.bat` (📄 auf dem Task zeigt sie) |
+| Skripte | `%APPDATA%\UpKeep\tasks\<id>.bat` |
 | Helfer | `%APPDATA%\UpKeep\tasks\appctl.ps1` (App starten/stoppen) · `relupd.ps1` (Release-Update) |
 | Windows-Aufgaben | Aufgabenplanung → Ordner **UpKeep** |
 | Log | `%APPDATA%\UpKeep\activity.log` |
+
+**📍 „Wo liegt was?“** an jedem Task zeigt dir genau diese Orte für den jeweiligen Task: die Windows-Aufgabe, die .bat, alle Hilfsdateien und den Hauptordner, jeweils mit „Zeigen“ und „Kopieren“. Dort stehen auch die Befehle, mit denen du alles im Notfall von Hand entfernst.
+
+Findet UpKeep in der Aufgabenplanung eine Aufgabe, zu der es keinen Task mehr gibt, erscheint oben ein Hinweis, über den du sie löschen kannst.
 
 Die .bat kannst du auch selbst aufrufen: `<id>.bat` = Update · `force` = Release neu installieren · `start | stop | restart | ensure` = App steuern.
 

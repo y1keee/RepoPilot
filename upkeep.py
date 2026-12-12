@@ -44,7 +44,7 @@ import pystray
 from PIL import Image, ImageDraw
 
 APP_NAME = "UpKeep"
-APP_VERSION = "5.1.0"
+APP_VERSION = "5.1.1"
 CONFIG_DIR = os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), APP_NAME)
 CONFIG_PATH = os.path.join(CONFIG_DIR, "config.json")
 LOG_PATH = os.path.join(CONFIG_DIR, "activity.log")
@@ -543,9 +543,12 @@ def bat_text(t):
         ]
     if app:
         L += ["rem --- App wieder starten ---", "%APPCTL% start",
-              'call :done updated "%BEHIND% neue Commits geholt · App neu gestartet"']
+              'set "CW=neue Commits"', 'if "%BEHIND%"=="1" set "CW=neuer Commit"',
+              'call :done updated "%BEHIND% %CW% geholt · App neu gestartet"']
     else:
-        L.append('call :done updated "%BEHIND% neue Commits geholt"')
+        L.append('set "CW=neue Commits"')
+        L.append('if "%BEHIND%"=="1" set "CW=neuer Commit"')
+        L.append('call :done updated "%BEHIND% %CW% geholt"')
     L += ["exit /b 0", ""]
     if app:
         L += [":keep", "rem App soll auch ohne Update weiterlaufen (24/7)", "%APPCTL% ensure", "exit /b 0", ""]
@@ -556,7 +559,9 @@ def bat_text(t):
         "exit /b 0",
         "",
         ":log",
-        '>>"%LOG%" echo %DATE% %TIME:~0,8%  [%~1]  %NAME%: %~2',
+        'set "TS=%DATE% %TIME:~0,8%"',
+        "for /f \"delims=\" %%i in ('powershell -NoProfile -Command \"Get-Date -Format \\\"yyyy-MM-dd HH:mm:ss\\\"\"') do set \"TS=%%i\"",
+        '>>"%LOG%" echo %TS%  [%~1]  %NAME%: %~2',
         "exit /b 0",
         "",
     ]
@@ -564,7 +569,7 @@ def bat_text(t):
 
 
 APPCTL_PS1 = r'''# UpKeep – App-Steuerung (automatisch erzeugt, wird bei jedem Start von UpKeep erneuert)
-# Aufruf: appctl.ps1 -Action start|ensure|stop|restart -Config <kachel>.app.json
+# Aufruf: appctl.ps1 -Action start|ensure|stop|restart -Config <task-id>.app.json
 param(
     [Parameter(Mandatory = $true)][string]$Action,
     [Parameter(Mandatory = $true)][string]$Config
@@ -574,7 +579,7 @@ $c = Get-Content -Raw -Encoding UTF8 -LiteralPath $Config | ConvertFrom-Json
 
 function Write-Log([string]$tag, [string]$msg) {
     $line = '{0}  [{1}]  {2}: {3}' -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $tag, $c.name, $msg
-    try { Add-Content -LiteralPath $c.log -Value $line -Encoding UTF8 } catch {}
+    try { [IO.File]::AppendAllText($c.log, $line + "`r`n", (New-Object System.Text.UTF8Encoding $false)) } catch {}
 }
 
 function Get-AppProcs {
@@ -839,7 +844,7 @@ def run_bat(t, arg="", wait=True):
 
 
 def query_tasks():
-    """{kachel_id bzw. kachel_id-app: {"state", "next" (datetime|None), "result"}} aller UpKeep-Aufgaben."""
+    """{task_id bzw. task_id-app: {"state", "next" (datetime|None), "result"}} aller UpKeep-Aufgaben."""
     ps = ("Get-ScheduledTask -TaskPath '\\" + TASK_FOLDER + "\\' -ErrorAction SilentlyContinue | ForEach-Object { "
           "$i = $_ | Get-ScheduledTaskInfo; $n = ''; if ($i.NextRunTime) { $n = $i.NextRunTime.ToString('s') }; "
           "$a = ''; if ($_.Actions.Count) { $a = [string]$_.Actions[0].Arguments }; "
@@ -1026,7 +1031,7 @@ def is_kept(rel, keep):
 
 RELUPD_PS1 = r'''# UpKeep – Release-Updater (automatisch erzeugt, wird bei jedem Start von UpKeep erneuert)
 # Lädt die gewählte Datei aus einem GitHub-Release und ersetzt im Hauptordner nur die ausgewählten Einträge.
-# Aufruf: relupd.ps1 -Config <kachel>.release.json [-Force]
+# Aufruf: relupd.ps1 -Config <task-id>.release.json [-Force]
 param(
     [Parameter(Mandatory = $true)][string]$Config,
     [switch]$Force
@@ -1426,7 +1431,7 @@ class TileCard(ctk.CTkFrame):
         if st is None:
             txt, col = "○  App: wird geprüft …", GRAY
         elif st[0]:
-            txt, col = f"●  App läuft" + (f" · PID {st[1]}" if st[1] else ""), STATUS_COLORS["ok"]
+            txt, col = "●  App läuft" + (f" · PID {st[1]}" if st[1] else ""), STATUS_COLORS["ok"]
         else:
             txt, col = "○  App gestoppt", STATUS_COLORS["dirty"]
         self.app_lbl.configure(text=txt, text_color=col)
@@ -1471,12 +1476,6 @@ class TileCard(ctk.CTkFrame):
 
     def show_locations(self):
         LocationsDialog(self.app, self.tile)
-
-    def show_bat(self):
-        p = bat_path(self.tile)
-        if not os.path.exists(p):
-            write_bat(self.tile)
-        subprocess.Popen(f'explorer /select,"{p}"')
 
     def edit(self):
         TileEditor(self.app, self.tile)
@@ -2447,6 +2446,12 @@ class App(ctk.CTk):
         self.after(1000, self._tick)
 
         if migrated:
+            for t in self.cfg["tiles"]:
+                for key in ("task", "app_task"):
+                    if (t.get(key) or "").startswith(LEGACY_NAME + "\\"):
+                        run_cmd(["schtasks", "/Delete", "/TN", t[key], "/F"])
+                        t[key] = ""
+            save_config(self.cfg)
             self.log(f"Einstellungen von {LEGACY_NAME} übernommen – Windows-Aufgaben werden unter „{APP_NAME}“ neu eingetragen", "info")
         n_auto = sum(1 for t in self.cfg["tiles"] if t["autostart"])
         self.log(f"{APP_NAME} {APP_VERSION} gestartet – {len(self.cfg['tiles'])} Task(s), "
@@ -2816,10 +2821,10 @@ class App(ctk.CTk):
             self.log("Keine Tasks zum Exportieren", "warn")
             return
         p = filedialog.asksaveasfilename(title="Tasks exportieren", defaultextension=".json",
-                                         initialfile="repopilot-kacheln.json", filetypes=[("JSON", "*.json")])
+                                         initialfile="upkeep-tasks.json", filetypes=[("JSON", "*.json")])
         if not p:
             return
-        data = {"repopilot": APP_VERSION,
+        data = {"upkeep": APP_VERSION,
                 "tiles": [{k: t[k] for k in TILE_EXPORT_KEYS} for t in self.cfg["tiles"]]}
         with open(p, "w", encoding="utf-8") as f:
             json.dump(data, f, indent=2, ensure_ascii=False)
