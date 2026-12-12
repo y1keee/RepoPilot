@@ -6,6 +6,10 @@ Schaltest du bei einer Kachel "In Windows eintragen" ein, erzeugt RepoPilot ein
 .bat-Skript und trägt es in die Windows-Aufgabenplanung ein. Ab dann erledigt Windows
 die Updates – RepoPilot muss dafür nicht laufen.
 
+Update-Service für 24/7-Apps: Hat eine Kachel eine App hinterlegt, macht die .bat zur
+geplanten Zeit: App sauber beenden → git pull (+ optionaler Build-Befehl) → App neu starten.
+Optional startet Windows die App bei der Anmeldung und ein Wächter startet sie nach Abstürzen neu.
+
 Zeitpläne pro Kachel
   * Intervall      – alle 5 Min … 12 Std
   * Täglich        – zu einer Uhrzeit an ausgewählten Wochentagen (verpasste Termine werden nachgeholt)
@@ -23,6 +27,7 @@ import subprocess
 import datetime
 import re
 import shutil
+import ctypes
 from xml.sax.saxutils import escape as xml_escape
 import uuid
 import winreg
@@ -35,7 +40,7 @@ import pystray
 from PIL import Image, ImageDraw
 
 APP_NAME = "RepoPilot"
-APP_VERSION = "3.0.0"
+APP_VERSION = "4.0.0"
 CONFIG_DIR = os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), APP_NAME)
 CONFIG_PATH = os.path.join(CONFIG_DIR, "config.json")
 LOG_PATH = os.path.join(CONFIG_DIR, "activity.log")
@@ -165,6 +170,14 @@ def new_tile(base=None, **overrides):
         "autostart": True,
         "autostash": base.get("autostash", False),
         "post_cmd": base.get("post_cmd", ""),
+        "app_enabled": False,        # Update-Service: App beenden -> updaten -> neu starten
+        "app_cmd": "",               # z. B. "python bot.py", "npm start", "MeineApp.exe"
+        "app_window": "normal",      # normal | minimized | hidden
+        "app_proc": "",              # optional: Prozessname, falls App anders gestartet wurde
+        "app_restart": "updates",    # updates | always
+        "app_logon": True,           # App bei Windows-Anmeldung starten
+        "app_watchdog": False,       # alle 5 Min prüfen und ggf. neu starten
+        "app_grace": 15,             # Sekunden zum sauberen Beenden
         "last_status": "idle",
         "last_msg": "Noch nicht geprüft",
         "last_check": 0,
@@ -175,7 +188,8 @@ def new_tile(base=None, **overrides):
 
 
 TILE_EXPORT_KEYS = ("name", "path", "remote", "color", "mode", "interval", "time", "days",
-                    "autostart", "autostash", "post_cmd")
+                    "autostart", "autostash", "post_cmd", "app_enabled", "app_cmd", "app_window",
+                    "app_proc", "app_restart", "app_logon", "app_watchdog", "app_grace")
 
 
 def parse_time(text):
@@ -379,9 +393,9 @@ TASK_FOLDER = "RepoPilot"
 DAYS_EN = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
 
 
-def task_name(t):
+def task_name(t, suffix=""):
     safe = re.sub(r"[^A-Za-z0-9 _.-]", "_", t.get("name") or "Kachel").strip()[:40] or "Kachel"
-    return f"{TASK_FOLDER}\\{safe}_{t['id']}"
+    return f"{TASK_FOLDER}\\{safe}_{t['id']}{suffix}"
 
 
 def bat_path(t):
@@ -390,6 +404,17 @@ def bat_path(t):
 
 def status_path(t):
     return os.path.join(STATUS_DIR, f"{t['id']}.txt")
+
+
+def app_json_path(t):
+    return os.path.join(TASK_DIR, f"{t['id']}.app.json")
+
+
+def pid_path(t):
+    return os.path.join(TASK_DIR, f"{t['id']}.pid")
+
+
+APPCTL_PATH = os.path.join(TASK_DIR, "appctl.ps1")
 
 
 def run_cmd(args, timeout=60):
@@ -401,16 +426,27 @@ def run_cmd(args, timeout=60):
         return 1, "", str(e)
 
 
+def bat_safe(text):
+    return re.sub(r'[&|<>^%!"()]', "_", text or "")
+
+
 def bat_text(t):
     git_exe = shutil.which("git")
-    name = re.sub(r'[&|<>^%!"()]', "_", t.get("name") or "Kachel")
+    name = bat_safe(t.get("name")) or "Kachel"
     repo = t["path"].replace("%", "%%")
+    app = bool(t.get("app_enabled") and (t.get("app_cmd") or "").strip())
+    always = app and t.get("app_restart") == "always"
     stash = " --autostash" if t.get("autostash") else ""
     post = (t.get("post_cmd") or "").strip()
     L = [
         "@echo off",
         f"rem RepoPilot – automatisch erzeugt fuer die Kachel \"{name}\".",
         f"rem Plan: {schedule_text(t)}",
+    ]
+    if app:
+        L.append("rem Update-Service: App beenden -> git pull -> App wieder starten")
+        L.append("rem Aufruf ohne Parameter = Update. Mit Parameter: start | stop | restart | ensure")
+    L += [
         "rem Aenderungen bitte in RepoPilot machen, diese Datei wird beim Speichern ueberschrieben.",
         "chcp 65001 >nul",
         "setlocal",
@@ -424,28 +460,46 @@ def bat_text(t):
     ]
     if git_exe:
         L.append(f'set "PATH={os.path.dirname(git_exe)};%PATH%"')
+    L.append('if not exist "%RP%\\status" mkdir "%RP%\\status"')
+    if app:
+        L += [
+            f'set APPCTL=powershell -NoProfile -ExecutionPolicy Bypass -File "%RP%\\tasks\\appctl.ps1" '
+            f'-Config "%RP%\\tasks\\{t["id"]}.app.json" -Action',
+            "",
+            'if /i "%~1"=="start" (%APPCTL% start & exit /b 0)',
+            'if /i "%~1"=="stop" (%APPCTL% stop & exit /b 0)',
+            'if /i "%~1"=="restart" (%APPCTL% restart & exit /b 0)',
+            'if /i "%~1"=="ensure" (%APPCTL% ensure & exit /b 0)',
+        ]
+    keep = "call :keep & " if app else ""
     L += [
-        'if not exist "%RP%\\status" mkdir "%RP%\\status"',
         "",
-        'cd /d "%REPO%" 2>nul || (call :done error "Ordner existiert nicht mehr" & exit /b 1)',
-        'git fetch --prune --quiet 2>nul || (call :done error "Fetch fehlgeschlagen - Netzwerk oder Zugang pruefen" & exit /b 1)',
+        f'cd /d "%REPO%" 2>nul || ({keep}call :done error "Ordner existiert nicht mehr" & exit /b 1)',
+        f'git fetch --prune --quiet 2>nul || ({keep}call :done error "Fetch fehlgeschlagen - Netzwerk oder Zugang pruefen" & exit /b 1)',
         "",
         'set "AHEAD=" & set "BEHIND="',
         "for /f \"tokens=1,2\" %%a in ('git rev-list --left-right --count HEAD...@{u} 2^>nul') do (set \"AHEAD=%%a\" & set \"BEHIND=%%b\")",
-        'if not defined BEHIND (call :done noupstream "Kein Upstream-Branch gesetzt" & exit /b 0)',
-        'if "%BEHIND%"=="0" if "%AHEAD%"=="0" (call :done ok "Aktuell" & exit /b 0)',
-        'if "%BEHIND%"=="0" (call :done ok "Aktuell · %AHEAD% lokale Commits voraus" & exit /b 0)',
-        'if not "%AHEAD%"=="0" (call :done diverged "Verzweigt: %BEHIND% neu, %AHEAD% lokal - bitte manuell mergen" & exit /b 0)',
+        f'if not defined BEHIND ({keep}call :done noupstream "Kein Upstream-Branch gesetzt" & exit /b 0)',
     ]
+    if always:
+        L += [
+            'if "%BEHIND%"=="0" (%APPCTL% restart & call :done ok "Aktuell · App neu gestartet" & exit /b 0)',
+        ]
+    else:
+        L += [
+            f'if "%BEHIND%"=="0" if "%AHEAD%"=="0" ({keep}call :done ok "Aktuell" & exit /b 0)',
+            f'if "%BEHIND%"=="0" ({keep}call :done ok "Aktuell · %AHEAD% lokale Commits voraus" & exit /b 0)',
+        ]
+    L.append(f'if not "%AHEAD%"=="0" ({keep}call :done diverged "Verzweigt: %BEHIND% neu, %AHEAD% lokal - bitte manuell mergen" & exit /b 0)')
     if not t.get("autostash"):
         L += [
             'set "DIRTY="',
             "for /f %%a in ('git status --porcelain --untracked-files^=no') do set \"DIRTY=1\"",
-            'if defined DIRTY (call :done dirty "%BEHIND% neue Commits, aber lokale Änderungen - übersprungen" & exit /b 0)',
+            f'if defined DIRTY ({keep}call :done dirty "%BEHIND% neue Commits, aber lokale Änderungen - übersprungen" & exit /b 0)',
         ]
-    L += [
-        f'git pull --ff-only --quiet{stash} 2>nul || (call :done error "Pull fehlgeschlagen" & exit /b 1)',
-    ]
+    if app:
+        L += ["", "rem --- App beenden, damit Dateien frei sind ---", "%APPCTL% stop"]
+    L.append(f'git pull --ff-only --quiet{stash} 2>nul || ({keep}call :done error "Pull fehlgeschlagen" & exit /b 1)')
     if post:
         L += [
             "rem --- Nach-Update-Befehl ---",
@@ -453,10 +507,15 @@ def bat_text(t):
             'call :log info "Nach-Update-Befehl beendet, Code %ERRORLEVEL%"',
             'cd /d "%REPO%"',
         ]
+    if app:
+        L += ["rem --- App wieder starten ---", "%APPCTL% start",
+              'call :done updated "%BEHIND% neue Commits geholt · App neu gestartet"']
+    else:
+        L.append('call :done updated "%BEHIND% neue Commits geholt"')
+    L += ["exit /b 0", ""]
+    if app:
+        L += [":keep", "rem App soll auch ohne Update weiterlaufen (24/7)", "%APPCTL% ensure", "exit /b 0", ""]
     L += [
-        'call :done updated "%BEHIND% neue Commits geholt"',
-        "exit /b 0",
-        "",
         ":done",
         '>"%STATUS%" echo %~1;%~2',
         'call :log %~1 "%~2"',
@@ -470,36 +529,158 @@ def bat_text(t):
     return "\r\n".join(L)
 
 
-def task_xml(t, enabled=True):
+APPCTL_PS1 = r'''# RepoPilot – App-Steuerung (automatisch erzeugt, wird bei jedem Start von RepoPilot erneuert)
+# Aufruf: appctl.ps1 -Action start|ensure|stop|restart -Config <kachel>.app.json
+param(
+    [Parameter(Mandatory = $true)][string]$Action,
+    [Parameter(Mandatory = $true)][string]$Config
+)
+$ErrorActionPreference = 'Stop'
+$c = Get-Content -Raw -Encoding UTF8 -LiteralPath $Config | ConvertFrom-Json
+
+function Write-Log([string]$tag, [string]$msg) {
+    $line = '{0}  [{1}]  {2}: {3}' -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $tag, $c.name, $msg
+    try { Add-Content -LiteralPath $c.log -Value $line -Encoding UTF8 } catch {}
+}
+
+function Get-AppProcs {
+    $list = New-Object System.Collections.ArrayList
+    if (Test-Path -LiteralPath $c.pid_file) {
+        $parts = ([string](Get-Content -Raw -LiteralPath $c.pid_file)).Trim() -split ';'
+        if ($parts.Count -ge 2) {
+            $p = Get-Process -Id ([int]$parts[0]) -ErrorAction SilentlyContinue
+            if ($p) {
+                try { $ok = $p.StartTime.ToFileTimeUtc().ToString() -eq $parts[1] } catch { $ok = $false }
+                if ($ok) { [void]$list.Add($p) }
+            }
+        }
+    }
+    if ($list.Count -eq 0 -and $c.proc_name) {
+        $n = [IO.Path]::GetFileNameWithoutExtension([string]$c.proc_name)
+        foreach ($p in @(Get-Process -Name $n -ErrorAction SilentlyContinue)) { [void]$list.Add($p) }
+    }
+    return , $list
+}
+
+function Get-Tree([int]$id) {
+    $all = @($id)
+    foreach ($ch in @(Get-CimInstance Win32_Process -Filter "ParentProcessId=$id" -ErrorAction SilentlyContinue)) {
+        $all += Get-Tree ([int]$ch.ProcessId)
+    }
+    return $all
+}
+
+function Stop-App {
+    $procs = Get-AppProcs
+    if ($procs.Count -eq 0) { return }
+    $ids = ($procs | ForEach-Object { $_.Id }) -join ', '
+    # 1. hoeflich: Fenster der App (auch von Kindprozessen, z. B. python im Konsolenfenster) schliessen
+    $asked = $false
+    foreach ($p in $procs) {
+        foreach ($id in (Get-Tree $p.Id)) {
+            $q = Get-Process -Id $id -ErrorAction SilentlyContinue
+            try { if ($q -and $q.MainWindowHandle -ne 0 -and $q.CloseMainWindow()) { $asked = $true } } catch {}
+        }
+    }
+    if ($asked) {
+        $deadline = (Get-Date).AddSeconds([int]$c.grace)
+        while ((Get-Date) -lt $deadline) {
+            $alive = @($procs | Where-Object { Get-Process -Id $_.Id -ErrorAction SilentlyContinue })
+            if ($alive.Count -eq 0) { break }
+            Start-Sleep -Milliseconds 500
+        }
+    }
+    # 2. wer nach der Wartezeit noch laeuft, wird samt Kindprozessen beendet
+    $forced = $false
+    foreach ($p in $procs) {
+        if (Get-Process -Id $p.Id -ErrorAction SilentlyContinue) {
+            & taskkill.exe /T /F /PID $p.Id 2>&1 | Out-Null
+            $forced = $true
+        }
+    }
+    Remove-Item -LiteralPath $c.pid_file -ErrorAction SilentlyContinue
+    Write-Log 'info' ("App beendet (PID $ids" + $(if ($forced) { ', erzwungen)' } else { ')' }))
+}
+
+function Start-App {
+    $cmd = ([string]$c.cmd).Trim()
+    if (-not $cmd) { Write-Log 'err' 'Kein Startbefehl hinterlegt'; return }
+    $dir = [string]$c.dir
+    $style = @{ normal = 'Normal'; minimized = 'Minimized'; hidden = 'Hidden' }[[string]$c.window]
+    if (-not $style) { $style = 'Normal' }
+
+    # Direkt startbare .exe (z. B. MeineApp.exe oder "C:\Pfad\App.exe" --flag)?
+    $exe = $null; $argLine = ''
+    if ($cmd -match '^"([^"]+\.exe)"\s*(.*)$' -or $cmd -match '^(\S+\.exe)\s*(.*)$') {
+        $exe = $Matches[1]; $argLine = $Matches[2]
+        if (-not [IO.Path]::IsPathRooted($exe)) { $exe = Join-Path $dir $exe }
+        if (-not (Test-Path -LiteralPath $exe)) { $exe = $null }
+    }
+    if ($exe) {
+        $sp = @{ FilePath = $exe; WorkingDirectory = $dir; WindowStyle = $style; PassThru = $true }
+        if ($argLine) { $sp.ArgumentList = $argLine }
+    } else {
+        # Konsolenbefehl (python bot.py, npm start, ...) in eigenem Konsolenfenster
+        $inner = 'cmd.exe /s /c "title ' + $c.title + ' & ' + $cmd + '"'
+        if ($style -eq 'Hidden') { $inner = '--headless ' + $inner }
+        $sp = @{ FilePath = 'conhost.exe'; ArgumentList = $inner; WorkingDirectory = $dir; WindowStyle = $style; PassThru = $true }
+    }
+    try {
+        $p = Start-Process @sp
+    } catch {
+        Write-Log 'err' ('App konnte nicht gestartet werden: ' + $_.Exception.Message)
+        exit 2
+    }
+    Set-Content -LiteralPath $c.pid_file -Value ('{0};{1}' -f $p.Id, $p.StartTime.ToFileTimeUtc()) -Encoding ASCII
+    Write-Log 'ok' "App gestartet (PID $($p.Id))"
+}
+
+switch ($Action) {
+    'start'   { if ((Get-AppProcs).Count -eq 0) { Start-App } }
+    'ensure'  { if ((Get-AppProcs).Count -eq 0) { Write-Log 'warn' 'App lief nicht - wird gestartet'; Start-App } }
+    'stop'    { Stop-App }
+    'restart' { Stop-App; Start-App }
+    default   { Write-Log 'err' "Unbekannte Aktion: $Action"; exit 1 }
+}
+exit 0
+'''
+
+
+def write_support_files():
+    os.makedirs(TASK_DIR, exist_ok=True)
+    with open(APPCTL_PATH, "w", encoding="utf-8-sig", newline="\r\n") as f:
+        f.write(APPCTL_PS1)
+
+
+def write_bat(t):
+    """Schreibt .bat (und bei App-Kacheln die App-Konfiguration) für eine Kachel."""
+    os.makedirs(TASK_DIR, exist_ok=True)
+    if t.get("app_enabled"):
+        write_support_files()
+        cfg = {
+            "name": t.get("name") or "Kachel",
+            "title": "RepoPilot - " + (bat_safe(t.get("name")) or "App"),
+            "cmd": t.get("app_cmd", ""),
+            "dir": t["path"],
+            "window": t.get("app_window", "normal"),
+            "proc_name": t.get("app_proc", ""),
+            "pid_file": pid_path(t),
+            "grace": int(t.get("app_grace") or 15),
+            "log": LOG_PATH,
+        }
+        with open(app_json_path(t), "w", encoding="utf-8") as f:
+            json.dump(cfg, f, indent=2, ensure_ascii=False)
+    with open(bat_path(t), "w", encoding="utf-8", newline="") as f:
+        f.write(bat_text(t))
+
+
+def _task_xml(triggers, bat_args, desc, enabled):
     esc = xml_escape
     user = f"{os.environ.get('USERDOMAIN', '')}\\{os.environ.get('USERNAME', '')}"
-    now = datetime.datetime.now().replace(second=0, microsecond=0)
-
-    def logon(delay):
-        return (f"<LogonTrigger><Enabled>true</Enabled><UserId>{esc(user)}</UserId>"
-                f"<Delay>{delay}</Delay></LogonTrigger>")
-
-    if t["mode"] == "interval":
-        start = (now + datetime.timedelta(minutes=1)).isoformat()
-        triggers = (f"<TimeTrigger><Repetition><Interval>PT{int(t['interval'])}M</Interval>"
-                    f"<StopAtDurationEnd>false</StopAtDurationEnd></Repetition>"
-                    f"<StartBoundary>{start}</StartBoundary><Enabled>true</Enabled></TimeTrigger>"
-                    + logon("PT1M"))
-    elif t["mode"] == "daily":
-        hh, mm = parse_time(t["time"]) or (8, 0)
-        start = datetime.datetime.combine(datetime.date.today(), datetime.time(hh, mm)).isoformat()
-        days = "".join(f"<{DAYS_EN[d]} />" for d in sorted(t["days"] or range(7)))
-        triggers = (f"<CalendarTrigger><StartBoundary>{start}</StartBoundary><Enabled>true</Enabled>"
-                    f"<ScheduleByWeek><DaysOfWeek>{days}</DaysOfWeek><WeeksInterval>1</WeeksInterval>"
-                    f"</ScheduleByWeek></CalendarTrigger>")
-    else:
-        triggers = logon("PT30S")
-
-    desc = f"RepoPilot-Kachel „{t['name']}“ – {schedule_text(t)}. Repo: {t['path']}"
     return f"""<?xml version="1.0" encoding="UTF-16"?>
 <Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
   <RegistrationInfo><Author>RepoPilot</Author><Description>{esc(desc)}</Description></RegistrationInfo>
-  <Triggers>{triggers}</Triggers>
+  <Triggers>{triggers.replace("{USER}", esc(user))}</Triggers>
   <Principals><Principal id="Author"><UserId>{esc(user)}</UserId><LogonType>InteractiveToken</LogonType><RunLevel>LeastPrivilege</RunLevel></Principal></Principals>
   <Settings>
     <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
@@ -510,36 +691,85 @@ def task_xml(t, enabled=True):
     <Enabled>{"true" if enabled else "false"}</Enabled>
     <ExecutionTimeLimit>PT1H</ExecutionTimeLimit>
   </Settings>
-  <Actions Context="Author"><Exec><Command>conhost.exe</Command><Arguments>--headless cmd.exe /c "{esc(bat_path(t))}"</Arguments></Exec></Actions>
+  <Actions Context="Author"><Exec><Command>conhost.exe</Command><Arguments>{esc(bat_args)}</Arguments></Exec></Actions>
 </Task>
 """
 
 
-def write_bat(t):
-    os.makedirs(TASK_DIR, exist_ok=True)
-    with open(bat_path(t), "w", encoding="utf-8", newline="") as f:
-        f.write(bat_text(t))
+LOGON = "<LogonTrigger><Enabled>true</Enabled><UserId>{USER}</UserId><Delay>%s</Delay></LogonTrigger>"
+
+
+def task_xml(t, enabled=True):
+    now = datetime.datetime.now().replace(second=0, microsecond=0)
+    if t["mode"] == "interval":
+        start = (now + datetime.timedelta(minutes=1)).isoformat()
+        triggers = (f"<TimeTrigger><Repetition><Interval>PT{int(t['interval'])}M</Interval>"
+                    f"<StopAtDurationEnd>false</StopAtDurationEnd></Repetition>"
+                    f"<StartBoundary>{start}</StartBoundary><Enabled>true</Enabled></TimeTrigger>")
+        if not t.get("app_enabled"):
+            triggers += LOGON % "PT1M"
+    elif t["mode"] == "daily":
+        hh, mm = parse_time(t["time"]) or (8, 0)
+        start = datetime.datetime.combine(datetime.date.today(), datetime.time(hh, mm)).isoformat()
+        days = "".join(f"<{DAYS_EN[d]} />" for d in sorted(t["days"] or range(7)))
+        triggers = (f"<CalendarTrigger><StartBoundary>{start}</StartBoundary><Enabled>true</Enabled>"
+                    f"<ScheduleByWeek><DaysOfWeek>{days}</DaysOfWeek><WeeksInterval>1</WeeksInterval>"
+                    f"</ScheduleByWeek></CalendarTrigger>")
+    else:
+        triggers = LOGON % "PT30S"
+    what = "App beenden, updaten, neu starten" if t.get("app_enabled") else "Repo updaten"
+    desc = f"RepoPilot-Kachel „{t['name']}“ – {what} – {schedule_text(t)}. Repo: {t['path']}"
+    return _task_xml(triggers, f'--headless cmd.exe /c "{bat_path(t)}"', desc, enabled)
+
+
+def app_task_xml(t, enabled=True):
+    """Zweite Aufgabe für App-Kacheln: App beim Anmelden starten und/oder Absturz-Wächter."""
+    triggers = ""
+    if t.get("app_logon"):
+        triggers += LOGON % "PT30S"
+    if t.get("app_watchdog"):
+        start = (datetime.datetime.now().replace(second=0, microsecond=0) + datetime.timedelta(minutes=1)).isoformat()
+        triggers += (f"<TimeTrigger><Repetition><Interval>PT5M</Interval><StopAtDurationEnd>false</StopAtDurationEnd>"
+                     f"</Repetition><StartBoundary>{start}</StartBoundary><Enabled>true</Enabled></TimeTrigger>")
+    desc = f"RepoPilot-Kachel „{t['name']}“ – hält die App am Laufen (Start bei Anmeldung / Wächter)."
+    return _task_xml(triggers, f'--headless cmd.exe /c "{bat_path(t)}" ensure', desc, enabled)
+
+
+def _create_task(name, xml, xml_file):
+    with open(xml_file, "w", encoding="utf-16") as f:
+        f.write(xml)
+    code, out, err = run_cmd(["schtasks", "/Create", "/TN", name, "/XML", xml_file, "/F"])
+    return None if code == 0 else last_line(err or out, "schtasks-Fehler")
 
 
 def register_task(t, enabled=True):
-    """Schreibt .bat + XML und trägt die Aufgabe ein. Gibt (taskname, fehler) zurück."""
+    """Schreibt .bat und trägt die Aufgabe(n) ein. Gibt (task, app_task, fehler) zurück."""
     write_bat(t)
-    xml_file = os.path.join(TASK_DIR, f"{t['id']}.xml")
-    with open(xml_file, "w", encoding="utf-16") as f:
-        f.write(task_xml(t, enabled))
     name = task_name(t)
-    old = t.get("task")
-    if old and old != name:
-        run_cmd(["schtasks", "/Delete", "/TN", old, "/F"])
-    code, out, err = run_cmd(["schtasks", "/Create", "/TN", name, "/XML", xml_file, "/F"])
-    return (name, None) if code == 0 else (old or "", last_line(err or out, "schtasks-Fehler"))
+    for key, new in (("task", name), ("app_task", task_name(t, "-app"))):
+        if t.get(key) and t[key] != new:
+            run_cmd(["schtasks", "/Delete", "/TN", t[key], "/F"])
+    err = _create_task(name, task_xml(t, enabled), os.path.join(TASK_DIR, f"{t['id']}.xml"))
+    if err:
+        return t.get("task", ""), t.get("app_task", ""), err
+    app_name = ""
+    if t.get("app_enabled") and (t.get("app_logon") or t.get("app_watchdog")):
+        app_name = task_name(t, "-app")
+        err = _create_task(app_name, app_task_xml(t, enabled), os.path.join(TASK_DIR, f"{t['id']}-app.xml"))
+        if err:
+            return name, "", "App-Start-Aufgabe: " + err
+    else:
+        run_cmd(["schtasks", "/Delete", "/TN", task_name(t, "-app"), "/F"])
+    return name, app_name, None
 
 
 def delete_task(t, remove_files=False):
-    if t.get("task"):
-        run_cmd(["schtasks", "/Delete", "/TN", t["task"], "/F"])
+    for key in ("task", "app_task"):
+        if t.get(key):
+            run_cmd(["schtasks", "/Delete", "/TN", t[key], "/F"])
     if remove_files:
-        for p in (bat_path(t), os.path.join(TASK_DIR, f"{t['id']}.xml"), status_path(t)):
+        for p in (bat_path(t), status_path(t), app_json_path(t), pid_path(t),
+                  os.path.join(TASK_DIR, f"{t['id']}.xml"), os.path.join(TASK_DIR, f"{t['id']}-app.xml")):
             try:
                 os.remove(p)
             except OSError:
@@ -547,17 +777,29 @@ def delete_task(t, remove_files=False):
 
 
 def set_task_enabled(t, enabled):
-    if t.get("task"):
-        return run_cmd(["schtasks", "/Change", "/TN", t["task"], "/ENABLE" if enabled else "/DISABLE"])[0] == 0
-    return False
+    ok = False
+    for key in ("task", "app_task"):
+        if t.get(key):
+            ok = run_cmd(["schtasks", "/Change", "/TN", t[key], "/ENABLE" if enabled else "/DISABLE"])[0] == 0 or ok
+    return ok
 
 
 def run_task_now(t):
     return run_cmd(["schtasks", "/Run", "/TN", t["task"]])[0] == 0 if t.get("task") else False
 
 
+def run_bat(t, arg="", wait=True):
+    """Führt die .bat der Kachel direkt aus (ohne Aufgabenplanung)."""
+    write_bat(t)
+    args = ["cmd.exe", "/c", bat_path(t)] + ([arg] if arg else [])
+    if wait:
+        return run_cmd(args, timeout=1800)[0]
+    subprocess.Popen(args, creationflags=NO_WINDOW)
+    return 0
+
+
 def query_tasks():
-    """{kachel_id: {"state", "next" (datetime|None), "result"}} aller RepoPilot-Aufgaben."""
+    """{kachel_id bzw. kachel_id-app: {"state", "next" (datetime|None), "result"}} aller RepoPilot-Aufgaben."""
     ps = ("Get-ScheduledTask -TaskPath '\\" + TASK_FOLDER + "\\' -ErrorAction SilentlyContinue | ForEach-Object { "
           "$i = $_ | Get-ScheduledTaskInfo; $n = ''; if ($i.NextRunTime) { $n = $i.NextRunTime.ToString('s') }; "
           "'{0}|{1}|{2}|{3}' -f $_.TaskName, $_.State, $i.LastTaskResult, $n }")
@@ -589,6 +831,48 @@ def read_status(t):
         return None
     status, _, msg = raw.partition(";")
     return status.strip() or "ok", msg.strip(), mtime
+
+
+def _pid_alive(pid, filetime):
+    k32 = ctypes.windll.kernel32
+    k32.OpenProcess.restype = ctypes.c_void_p
+    h = k32.OpenProcess(0x1000, False, int(pid))  # PROCESS_QUERY_LIMITED_INFORMATION
+    if not h:
+        return False
+    try:
+        code = ctypes.c_ulong()
+        if not k32.GetExitCodeProcess(ctypes.c_void_p(h), ctypes.byref(code)) or code.value != 259:
+            return False
+        times = [ctypes.c_ulonglong() for _ in range(4)]
+        if not k32.GetProcessTimes(ctypes.c_void_p(h), *[ctypes.byref(x) for x in times]):
+            return True
+        return str(times[0].value) == filetime
+    finally:
+        k32.CloseHandle(ctypes.c_void_p(h))
+
+
+def app_status(t):
+    """(läuft?, pid) der App einer Kachel – über die PID-Datei oder den Prozessnamen."""
+    try:
+        with open(pid_path(t), "r", encoding="ascii") as f:
+            pid, _, ft = f.read().strip().partition(";")
+        if pid and _pid_alive(int(pid), ft.strip()):
+            return True, int(pid)
+    except (OSError, ValueError):
+        pass
+    name = (t.get("app_proc") or "").strip()
+    if name:
+        if not name.lower().endswith(".exe"):
+            name += ".exe"
+        _, out, _ = run_cmd(["tasklist", "/FI", f"IMAGENAME eq {name}", "/FO", "CSV", "/NH"], timeout=15)
+        for line in out.splitlines():
+            cols = [c.strip('"') for c in line.split('","')]
+            if len(cols) > 1 and cols[0].lower() == name.lower():
+                try:
+                    return True, int(cols[1])
+                except ValueError:
+                    return True, None
+    return False, None
 
 
 # --------------------------------------------------------------------------- icon
@@ -702,8 +986,17 @@ class TileCard(ctk.CTkFrame):
         self.next = ctk.CTkLabel(self, text="", anchor="w", text_color=GRAY, font=ctk.CTkFont(size=12))
         self.next.grid(row=5, column=0, sticky="ew", padx=16, pady=(2, 8))
 
+        self.app_row = ctk.CTkFrame(self, corner_radius=10, fg_color=("#f0f0f6", "#22232d"))
+        self.app_lbl = ctk.CTkLabel(self.app_row, text="", anchor="w", font=ctk.CTkFont(family="Segoe UI", size=12))
+        self.app_lbl.pack(side="left", padx=10, pady=4)
+        for txt, arg in (("↻", "restart"), ("■", "stop"), ("▶", "start")):
+            ctk.CTkButton(self.app_row, text=txt, width=30, height=26, corner_radius=7, fg_color="transparent",
+                          hover_color=("#e0e0ea", "#30323f"), text_color=("#333", "#ddd"),
+                          font=ctk.CTkFont(size=13), command=lambda a=arg: self.app_action(a)
+                          ).pack(side="right", padx=1, pady=2)
+
         foot = ctk.CTkFrame(self, fg_color="transparent")
-        foot.grid(row=6, column=0, sticky="ew", padx=10, pady=(0, 12))
+        foot.grid(row=7, column=0, sticky="ew", padx=10, pady=(0, 12))
         self.auto = ctk.CTkSwitch(foot, text="In Windows", command=self.toggle, progress_color=ACCENT,
                                   font=ctk.CTkFont(family="Segoe UI", size=12, weight="bold"))
         self.auto.pack(side="left", padx=6)
@@ -725,7 +1018,27 @@ class TileCard(ctk.CTkFrame):
         color = STATUS_COLORS.get(st) if st in ("updated", "dirty", "diverged", "error") else None
         self.status.configure(text=t.get("last_msg", ""), text_color=color or ("#222", "#e6e6ee"))
         (self.auto.select if t.get("autostart") else self.auto.deselect)()
+        if t.get("app_enabled"):
+            self.app_row.grid(row=6, column=0, sticky="ew", padx=14, pady=(0, 8))
+            self.update_app()
+        else:
+            self.app_row.grid_forget()
         self.update_next()
+
+    def update_app(self):
+        if not self.tile.get("app_enabled"):
+            return
+        st = self.app.app_states.get(self.tile["id"])
+        if st is None:
+            txt, col = "○  App: wird geprüft …", GRAY
+        elif st[0]:
+            txt, col = f"●  App läuft" + (f" · PID {st[1]}" if st[1] else ""), STATUS_COLORS["ok"]
+        else:
+            txt, col = "○  App gestoppt", STATUS_COLORS["dirty"]
+        self.app_lbl.configure(text=txt, text_color=col)
+
+    def app_action(self, arg):
+        self.app.app_action(self.tile, arg)
 
     def update_next(self):
         t, app = self.tile, self.app
@@ -797,7 +1110,7 @@ class TileEditor(ctk.CTkToplevel):
         self.existing = tile
         self.t = dict(tile) if tile else new_tile()
         self.title("Kachel bearbeiten" if tile else "Neue Kachel bauen")
-        self.geometry("600x720")
+        self.geometry("640x780")
         self.minsize(560, 660)
         self.transient(app)
         self.configure(fg_color=("#f4f4f8", "#15161c"))
@@ -831,7 +1144,7 @@ class TileEditor(ctk.CTkToplevel):
             self.path.insert(0, self.t["path"])
         self.path.grid(row=0, column=0, sticky="ew")
         self.path.bind("<FocusOut>", lambda e: self._update_hint())
-        btn_style = dict(height=36, fg_color=("#e4e4ee", "#2a2c38"), hover_color=("#d8d8e4", "#343645"),
+        self.btn_style = btn_style = dict(height=36, fg_color=("#e4e4ee", "#2a2c38"), hover_color=("#d8d8e4", "#343645"),
                          text_color=("#222", "#e6e6ee"))
         ctk.CTkButton(rf, text="Ordner …", width=90, command=self._pick_folder, **btn_style
                       ).grid(row=0, column=1, padx=(6, 0))
@@ -919,7 +1232,65 @@ class TileEditor(ctk.CTkToplevel):
             self.color_btns[c] = b
         self._pick_color(self.color)
 
-        # 4. Autostart
+        # 4. App (Update-Service)
+        section("4   App am Laufen halten (Update-Service)")
+        self.app_on = ctk.CTkSwitch(body, progress_color=ACCENT, command=self._app_toggled,
+                                    text="Diese Kachel betreibt eine App:  beenden → updaten → neu starten")
+        (self.app_on.select if self.t["app_enabled"] else self.app_on.deselect)()
+        self.app_on.grid(row=r, column=0, sticky="w", padx=16)
+        r += 1
+        self.app_box = ctk.CTkFrame(body, corner_radius=12, fg_color=("#ffffff", "#1b1c24"))
+        self.app_box_row = r
+        r += 1
+        ab = self.app_box
+        ab.grid_columnconfigure(0, weight=1)
+        ctk.CTkLabel(ab, text="Startbefehl (läuft im Repo-Ordner)", anchor="w").grid(
+            row=0, column=0, columnspan=2, sticky="ew", padx=14, pady=(12, 2))
+        self.app_cmd = ctk.CTkEntry(ab, height=34, placeholder_text="z. B.  python bot.py   ·   npm start   ·   MeineApp.exe")
+        if self.t["app_cmd"]:
+            self.app_cmd.insert(0, self.t["app_cmd"])
+        self.app_cmd.grid(row=1, column=0, sticky="ew", padx=(14, 6))
+        ctk.CTkButton(ab, text="Datei …", width=80, command=self._pick_exe, **btn_style).grid(row=1, column=1, padx=(0, 14))
+
+        def seg(row, label, values, current):
+            f = ctk.CTkFrame(ab, fg_color="transparent")
+            f.grid(row=row, column=0, columnspan=2, sticky="ew", padx=14, pady=(10, 0))
+            ctk.CTkLabel(f, text=label, width=110, anchor="w").pack(side="left")
+            sb = ctk.CTkSegmentedButton(f, values=list(values.values()), selected_color=ACCENT,
+                                        selected_hover_color=ACCENT_HOVER)
+            sb.set(values[current])
+            sb.pack(side="left", fill="x", expand=True)
+            return sb
+
+        self.APP_WINDOWS = {"normal": "Normal", "minimized": "Minimiert", "hidden": "Versteckt"}
+        self.APP_RESTARTS = {"updates": "Nur bei Updates", "always": "Immer zur geplanten Zeit"}
+        self.app_window = seg(2, "Fenster", self.APP_WINDOWS, self.t["app_window"])
+        self.app_restart = seg(3, "Neu starten", self.APP_RESTARTS, self.t["app_restart"])
+        self.app_logon = ctk.CTkSwitch(ab, text="App bei Windows-Anmeldung starten (24/7 auch nach Neustart)",
+                                       progress_color=ACCENT)
+        (self.app_logon.select if self.t["app_logon"] else self.app_logon.deselect)()
+        self.app_logon.grid(row=4, column=0, columnspan=2, sticky="w", padx=14, pady=(12, 0))
+        self.app_watch = ctk.CTkSwitch(ab, text="Absturz-Wächter: alle 5 Min prüfen und ggf. neu starten",
+                                       progress_color=ACCENT)
+        (self.app_watch.select if self.t["app_watchdog"] else self.app_watch.deselect)()
+        self.app_watch.grid(row=5, column=0, columnspan=2, sticky="w", padx=14, pady=(8, 0))
+        adv = ctk.CTkFrame(ab, fg_color="transparent")
+        adv.grid(row=6, column=0, columnspan=2, sticky="ew", padx=14, pady=(12, 14))
+        adv.grid_columnconfigure(1, weight=1)
+        ctk.CTkLabel(adv, text="Prozessname", anchor="w", width=110).grid(row=0, column=0, sticky="w")
+        self.app_proc = ctk.CTkEntry(adv, height=30, placeholder_text="optional, z. B. MeineApp.exe – falls die App schon anders läuft")
+        if self.t["app_proc"]:
+            self.app_proc.insert(0, self.t["app_proc"])
+        self.app_proc.grid(row=0, column=1, sticky="ew")
+        ctk.CTkLabel(adv, text="Wartezeit (s)", anchor="w", width=110).grid(row=1, column=0, sticky="w", pady=(6, 0))
+        self.app_grace = ctk.CTkEntry(adv, height=30, width=70, justify="center")
+        self.app_grace.insert(0, str(self.t["app_grace"]))
+        self.app_grace.grid(row=1, column=1, sticky="w", pady=(6, 0))
+        ctk.CTkLabel(adv, text="so lange darf die App sauber beenden, danach wird sie hart beendet",
+                     text_color=GRAY, font=ctk.CTkFont(size=11)).grid(row=2, column=0, columnspan=2, sticky="w")
+        self._app_toggled()
+
+        # 5. Autostart
         auto_box = ctk.CTkFrame(body, corner_radius=12, fg_color=("#ecebff", "#221d3d"),
                                 border_width=1, border_color=("#d6d0ff", "#3a3170"))
         auto_box.grid(row=r, column=0, sticky="ew", padx=16, pady=(20, 10))
@@ -931,7 +1302,8 @@ class TileEditor(ctk.CTkToplevel):
         ctk.CTkLabel(auto_box, justify="left", anchor="w", text_color=("#5b45e0", "#b9a8ff"),
                      font=ctk.CTkFont(size=11),
                      text="Erzeugt ein .bat-Skript und eine Windows-Aufgabe. Windows aktualisiert das Repo\n"
-                          "dann selbst nach Plan – RepoPilot muss dafür nicht laufen. Aus = nur manuell per ⟳."
+                          "(und startet die App neu) selbst nach Plan – RepoPilot muss dafür nicht laufen.\n"
+                          "Aus = nur manuell per ⟳."
                      ).pack(anchor="w", padx=14, pady=(0, 12))
 
         foot = ctk.CTkFrame(self, fg_color="transparent")
@@ -957,6 +1329,31 @@ class TileEditor(ctk.CTkToplevel):
             f.pack_forget()
         key = next(k for k, v in MODES.items() if v == label)
         {"interval": self.f_interval, "daily": self.f_daily, "startup": self.f_startup}[key].pack(fill="x")
+
+    def _app_toggled(self):
+        if self.app_on.get():
+            self.app_box.grid(row=self.app_box_row, column=0, sticky="ew", padx=16, pady=(8, 0))
+        else:
+            self.app_box.grid_forget()
+
+    def _pick_exe(self):
+        start = self.path.get().strip() or None
+        f = filedialog.askopenfilename(parent=self, title="Programm/Skript zum Starten wählen", initialdir=start,
+                                       filetypes=[("Programme & Skripte", "*.exe *.bat *.cmd *.py *.js *.ps1"),
+                                                  ("Alle Dateien", "*.*")])
+        if not f:
+            return
+        f = os.path.normpath(f)
+        repo = os.path.normpath(self.path.get().strip() or "")
+        rel = os.path.relpath(f, repo) if repo and os.path.normcase(f).startswith(os.path.normcase(repo) + os.sep) else f
+        ext = os.path.splitext(f)[1].lower()
+        q = f'"{rel}"' if " " in rel else rel
+        cmd = {".py": f"python {q}", ".js": f"node {q}",
+               ".ps1": f"powershell -NoProfile -ExecutionPolicy Bypass -File {q}"}.get(ext, q)
+        self.app_cmd.delete(0, "end")
+        self.app_cmd.insert(0, cmd)
+        if ext == ".exe" and not self.app_proc.get().strip():
+            self.app_proc.insert(0, os.path.basename(f))
 
     def _toggle_day(self, i):
         self.days ^= {i}
@@ -1057,6 +1454,20 @@ class TileEditor(ctk.CTkToplevel):
             self.t["days"] = sorted(self.days)
         if mode == "interval":
             self.t["interval"] = INTERVALS[self.interval.get()]
+        app_on = bool(self.app_on.get())
+        if app_on and not self.app_cmd.get().strip():
+            messagebox.showwarning(APP_NAME, "Bitte einen Startbefehl für die App eintragen.", parent=self)
+            return
+        try:
+            grace = max(1, min(600, int(self.app_grace.get().strip() or 15)))
+        except ValueError:
+            messagebox.showwarning(APP_NAME, "Wartezeit bitte als Zahl in Sekunden angeben.", parent=self)
+            return
+        self.t.update(app_enabled=app_on, app_cmd=self.app_cmd.get().strip(),
+                      app_window=next(k for k, v in self.APP_WINDOWS.items() if v == self.app_window.get()),
+                      app_restart=next(k for k, v in self.APP_RESTARTS.items() if v == self.app_restart.get()),
+                      app_logon=bool(self.app_logon.get()), app_watchdog=bool(self.app_watch.get()),
+                      app_proc=self.app_proc.get().strip(), app_grace=grace)
         if not self.existing or os.path.normcase(self.existing["path"]) != os.path.normcase(info["path"]):
             self.t.update(last_status="idle", last_msg="Noch nicht geprüft", last_check=0, commit="")
         self.t.update(path=info["path"], remote=info["remote"], branch=info["branch"],
@@ -1080,6 +1491,8 @@ class App(ctk.CTk):
         self.task_pool = ThreadPoolExecutor(max_workers=1)   # schtasks-Aufrufe nacheinander
         self.running = {}                                    # id -> Startzeit
         self.task_info = None                                # Antwort der Aufgabenplanung
+        self.app_states = {}                                 # id -> (läuft?, pid)
+        self._app_check_busy = False
         self.cards = {}
         self.cols = 0
         self.tray = None
@@ -1097,7 +1510,7 @@ class App(ctk.CTk):
         self.render_tiles()
         self._migrate_run_key()
         for t in self.cfg["tiles"]:
-            if t["autostart"]:
+            if t["autostart"] or t.get("app_enabled"):
                 try:
                     write_bat(t)   # Skripte immer auf aktuellem Stand halten
                 except OSError:
@@ -1304,10 +1717,12 @@ class App(ctk.CTk):
 
         def job():
             if snap["autostart"]:
-                name, err = register_task(snap, enabled=not paused)
+                name, app_name, err = register_task(snap, enabled=not paused)
             else:
                 delete_task(snap)
-                name, err = "", None
+                if snap.get("app_enabled"):
+                    write_bat(snap)
+                name, app_name, err = "", "", None
 
             def done():
                 live = next((t for t in self.cfg["tiles"] if t["id"] == snap["id"]), None)
@@ -1317,10 +1732,16 @@ class App(ctk.CTk):
                     self.log(f"{live['name']}: Windows-Aufgabe konnte nicht angelegt werden – {err}", "err")
                 else:
                     had = bool(live.get("task"))
-                    live["task"] = name
+                    live["task"], live["app_task"] = name, app_name
                     self.save()
                     if snap["autostart"]:
-                        self.log(f"{live['name']}: als Windows-Aufgabe eingetragen ({schedule_text(live).strip()}) "
+                        extra = ""
+                        if snap.get("app_enabled"):
+                            extra = " · App wird dabei beendet und neu gestartet"
+                            if app_name:
+                                extra += " · App-Start bei Anmeldung" if snap.get("app_logon") else ""
+                                extra += " · Absturz-Wächter" if snap.get("app_watchdog") else ""
+                        self.log(f"{live['name']}: als Windows-Aufgabe eingetragen ({schedule_text(live).strip()}){extra} "
                                  f"→ läuft jetzt auch ohne RepoPilot", "ok")
                     elif had:
                         self.log(f"{live['name']}: Windows-Aufgabe entfernt – nur noch manuell", "info")
@@ -1338,13 +1759,42 @@ class App(ctk.CTk):
                 self.task_info = info
                 if repair:
                     for t in self.cfg["tiles"]:
-                        if t["autostart"] and t["id"] not in info:
+                        wants_app = t.get("app_enabled") and (t.get("app_logon") or t.get("app_watchdog"))
+                        if t["autostart"] and (t["id"] not in info or (wants_app and t["id"] + "-app" not in info)):
                             self.log(f"{t['name']}: Windows-Aufgabe fehlt – wird neu angelegt", "warn")
                             self.sync_task(t)
                 for c in self.cards.values():
                     c.update_next()
             self.q.put(("call", done))
         self.task_pool.submit(job)
+
+    def app_action(self, tile, arg):
+        names = {"start": "wird gestartet", "stop": "wird beendet", "restart": "wird neu gestartet"}
+        self.log(f"{tile['name']}: App {names.get(arg, arg)} …", "info", to_file=False)
+        snap = dict(tile)
+
+        def job():
+            run_bat(snap, arg)
+            self.q.put(("call", self.check_apps))
+        self.pool.submit(job)
+
+    def check_apps(self):
+        tiles = [dict(t) for t in self.cfg["tiles"] if t.get("app_enabled")]
+        if not tiles or self._app_check_busy:
+            return
+        self._app_check_busy = True
+
+        def job():
+            states = {t["id"]: app_status(t) for t in tiles}
+
+            def done():
+                self._app_check_busy = False
+                self.app_states.update(states)
+                for tid in states:
+                    if tid in self.cards:
+                        self.cards[tid].update_app()
+            self.q.put(("call", done))
+        self.pool.submit(job)
 
     def _migrate_run_key(self):
         if autostart_value():
@@ -1444,7 +1894,7 @@ class App(ctk.CTk):
     def _toggle_pause(self):
         paused = self.cfg["paused"] = bool(self.sw_pause.get())
         self.save()
-        tiles = [dict(t) for t in self.cfg["tiles"] if t["autostart"] and t.get("task")]
+        tiles = [dict(t) for t in self.cfg["tiles"] if t["autostart"] and (t.get("task") or t.get("app_task"))]
 
         def job():
             for t in tiles:
@@ -1489,6 +1939,10 @@ class App(ctk.CTk):
                     self.q.put(("result", snapshot["id"], {"status": "error", "pulled": 0, "branch": "", "commit": "",
                                                            "msg": "Windows-Aufgabe konnte nicht gestartet werden"}))
             self.task_pool.submit(run_task)
+            return
+        if tile.get("app_enabled"):
+            # App-Kachel ohne Windows-Aufgabe: dieselbe .bat direkt ausführen (Ergebnis kommt über die Statusdatei)
+            self.pool.submit(lambda: run_bat(snapshot))
             return
 
         def job():
@@ -1559,6 +2013,8 @@ class App(ctk.CTk):
                 self.running.pop(tid, None)
         if self._ticks % 2 == 0:
             self._check_status_files()
+        if self._ticks % 5 == 1:
+            self.check_apps()
         if self._ticks % 60 == 0:
             self.refresh_tasks()
         self.btn_all.configure(text="⟳   Läuft …" if self.running else "⟳   Alle jetzt updaten")

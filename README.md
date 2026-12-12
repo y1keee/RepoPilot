@@ -1,35 +1,58 @@
-# RepoPilot – Repos auf Autopilot
+# RepoPilot – Update-Service für deine 24/7-Apps
 
-`dist\RepoPilot.exe` starten. Voraussetzung: [Git für Windows](https://git-scm.com) ist installiert.
+Du hast eine App (Bot, Server, Tool …), die rund um die Uhr laufen soll und aus einem Git-Repo kommt?
+RepoPilot macht daraus einen **Update-Service**, ganz ohne dass RepoPilot selbst laufen muss:
 
-## Prinzip: Kachel → .bat → Windows-Aufgabe
-Eine **Kachel** = ein Repo + **wann** es aktualisiert wird.
+> **22:00 Uhr** → App sauber beenden → `git pull` (+ optional `npm install` / Build) → App wieder starten
 
-1. **＋ Neue Kachel bauen** → Repo-Ordner wählen (oder per GitHub-URL klonen)
-2. Zeitplan wählen:
-   - **Intervall**: alle 5 Min bis 12 Std, zusätzlich 1 Min nach jeder Anmeldung
-   - **Täglich**: Uhrzeit + Wochentage. Verpasste Termine holt Windows nach, sobald der PC wieder an ist.
-   - **Bei Anmeldung**: einmal, ca. 30 Sek. nach der Windows-Anmeldung
-3. Schalter **„In Windows eintragen“** an → RepoPilot erzeugt
-   - ein Skript `%APPDATA%\RepoPilot\tasks\<id>.bat` und
-   - eine Windows-Aufgabe unter **Aufgabenplanung → RepoPilot**.
+Das erledigt eine **.bat**, die RepoPilot erzeugt und in die **Windows-Aufgabenplanung** einträgt.
 
-Ab dann führt **Windows** die .bat nach Plan aus, unsichtbar im Hintergrund.
-**RepoPilot muss dafür nicht laufen**, du brauchst die App nur zum Einrichten und Anschauen.
+**[⬇ RepoPilot.exe herunterladen](https://github.com/y1keee/RepoPilot/releases/latest)**. Voraussetzung: [Git für Windows](https://git-scm.com)
 
-Die .bat macht: `git fetch` → prüfen, ob es neue Commits gibt → `git pull --ff-only` → optional dein Befehl (z. B. `npm install`).
-Lokale Änderungen oder abweichende Stände werden **nie** überschrieben (außer du schaltest Autostash ein).
-Ergebnisse landen in `%APPDATA%\RepoPilot\activity.log`. Beim nächsten Öffnen zeigt RepoPilot sie auf den Kacheln an.
+## So geht's
+1. **＋ Neue Kachel bauen** und das Repo wählen (vorhandener Ordner oder direkt per GitHub-URL klonen)
+2. **Wann** soll aktualisiert werden?
+   - **Täglich**: Uhrzeit + Wochentage, z. B. Mo–So um 22:00 (verpasste Termine holt Windows nach)
+   - **Intervall**: alle 5 Min bis 12 Std
+   - **Bei Anmeldung**: einmal nach dem Windows-Login
+3. **App am Laufen halten** (optional)
+   - Startbefehl, wird im Repo-Ordner ausgeführt: `python bot.py`, `npm start`, `MeineApp.exe` …
+   - Fenster: normal / minimiert / versteckt
+   - Neu starten: **nur bei Updates** oder **immer** zur geplanten Zeit
+   - **App bei Windows-Anmeldung starten**, damit sie nach einem Neustart wieder läuft
+   - **Absturz-Wächter**: prüft alle 5 Min und startet die App ggf. neu
+4. **„In Windows eintragen“** einschalten und speichern. Fertig, RepoPilot kannst du jetzt schließen.
+
+## Was die .bat zur geplanten Zeit macht
+1. `git fetch` und prüfen, ob es neue Commits gibt
+2. Keine Updates → App läuft einfach weiter (läuft sie nicht, wird sie gestartet)
+3. Updates da → **App beenden**: erst höflich (Fenster schließen), nach der Wartezeit hart
+4. `git pull --ff-only` → optional dein Nach-Update-Befehl → **App starten**
+5. Schlägt etwas fehl, wird die App trotzdem wieder gestartet. Dein Dienst bleibt nicht aus.
+
+Lokale Änderungen oder abweichende Stände werden **nie** überschrieben, sondern übersprungen (außer du schaltest Autostash ein).
+
+## Wo liegt was
+| | |
+|---|---|
+| Skripte | `%APPDATA%\RepoPilot\tasks\<id>.bat` (📄 auf der Kachel zeigt sie) |
+| App-Steuerung | `%APPDATA%\RepoPilot\tasks\appctl.ps1` |
+| Windows-Aufgaben | Aufgabenplanung → Ordner **RepoPilot** |
+| Log | `%APPDATA%\RepoPilot\activity.log` |
+
+Die .bat kannst du auch selbst aufrufen: `<id>.bat` = Update, `<id>.bat start | stop | restart | ensure` = App steuern.
 
 ## Auf der Kachel
-- ⟳ jetzt ausführen (bei eingetragenen Kacheln über die echte Windows-Aufgabe)
-- 📄 zeigt die erzeugte .bat im Explorer
-- ✎ bearbeiten (Aufgabe wird beim Speichern aktualisiert) · ✕ löschen (entfernt Aufgabe + .bat)
+⟳ jetzt updaten · ▶ ■ ↻ App starten/stoppen/neu starten · 📄 .bat zeigen · 🌐 GitHub · 📂 Ordner · ✎ bearbeiten · ✕ löschen
 
-## Sonst noch
-- **Ordner scannen**: Kacheln für alle Repos in einem Ordner
-- **Export/Import** der Kacheln als JSON
-- **Alle Aufgaben pausieren** (deaktiviert die Windows-Aufgaben) · **Aufgabenplanung öffnen**
+Weitere Funktionen: Ordner scannen, Kacheln exportieren/importieren (JSON), alle Aufgaben pausieren.
 
-## Neu bauen
-RepoPilot vorher beenden, dann `build.bat` doppelklicken → `dist\RepoPilot.exe`
+## Selbst bauen
+```bat
+build.bat
+```
+Das Skript legt eine venv an, installiert `customtkinter`, `pystray`, `pillow` und `pyinstaller` und erzeugt `dist\RepoPilot.exe`.
+RepoPilot vorher beenden, sonst ist die EXE gesperrt.
+
+## Lizenz
+[MIT](LICENSE)
