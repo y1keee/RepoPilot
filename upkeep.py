@@ -44,7 +44,7 @@ import pystray
 from PIL import Image, ImageDraw
 
 APP_NAME = "UpKeep"
-APP_VERSION = "5.0.1"
+APP_VERSION = "5.1.0"
 CONFIG_DIR = os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), APP_NAME)
 CONFIG_PATH = os.path.join(CONFIG_DIR, "config.json")
 LOG_PATH = os.path.join(CONFIG_DIR, "activity.log")
@@ -842,21 +842,24 @@ def query_tasks():
     """{kachel_id bzw. kachel_id-app: {"state", "next" (datetime|None), "result"}} aller UpKeep-Aufgaben."""
     ps = ("Get-ScheduledTask -TaskPath '\\" + TASK_FOLDER + "\\' -ErrorAction SilentlyContinue | ForEach-Object { "
           "$i = $_ | Get-ScheduledTaskInfo; $n = ''; if ($i.NextRunTime) { $n = $i.NextRunTime.ToString('s') }; "
-          "'{0}|{1}|{2}|{3}' -f $_.TaskName, $_.State, $i.LastTaskResult, $n }")
+          "$a = ''; if ($_.Actions.Count) { $a = [string]$_.Actions[0].Arguments }; "
+          "'{0}|{1}|{2}|{3}|{4}' -f $_.TaskName, $_.State, $i.LastTaskResult, $n, $a }")
     code, out, _ = run_cmd(["powershell", "-NoProfile", "-NonInteractive", "-Command", ps], timeout=60)
     if code != 0:
         return None
     info = {}
     for line in out.splitlines():
-        parts = line.strip().split("|")
-        if len(parts) != 4 or "_" not in parts[0]:
+        parts = line.strip().split("|", 4)
+        if len(parts) < 4 or "_" not in parts[0]:
             continue
+        action = parts[4] if len(parts) > 4 else ""
         nxt = None
         try:
             nxt = datetime.datetime.fromisoformat(parts[3]) if parts[3] else None
         except ValueError:
             pass
-        info[parts[0].rsplit("_", 1)[1]] = {"state": parts[1], "result": parts[2], "next": nxt}
+        info[parts[0].rsplit("_", 1)[1]] = {"state": parts[1], "result": parts[2], "next": nxt,
+                                            "name": f"{TASK_FOLDER}\\{parts[0]}", "action": action}
     return info
 
 
@@ -1228,6 +1231,25 @@ def write_release_json(t):
 
 # --------------------------------------------------------------------------- icon
 
+def reveal(path):
+    """Datei im Explorer markieren bzw. Ordner öffnen."""
+    if os.path.isfile(path):
+        subprocess.Popen(f'explorer /select,"{path}"')
+    elif os.path.isdir(path):
+        os.startfile(path)
+    elif os.path.isdir(os.path.dirname(path)):
+        os.startfile(os.path.dirname(path))
+
+
+def open_task_scheduler():
+    # mmc.exe direkt zu starten scheitert ohne Admin-Rechte still (ERROR_ELEVATION_REQUIRED);
+    # über die Shell fragt Windows bei Bedarf selbst nach.
+    try:
+        os.startfile("taskschd.msc")
+    except OSError:
+        subprocess.Popen(["cmd.exe", "/c", "start", "", "taskschd.msc"], creationflags=NO_WINDOW)
+
+
 def resource_path(rel):
     base = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
     return os.path.join(base, rel)
@@ -1369,7 +1391,7 @@ class TileCard(ctk.CTkFrame):
         self.auto = ctk.CTkSwitch(foot, text="In Windows", command=self.toggle, progress_color=ACCENT,
                                   font=ctk.CTkFont(family="Segoe UI", size=12, weight="bold"))
         self.auto.pack(side="left", padx=6)
-        for txt, cmd in (("✕", self.remove), ("✎", self.edit), ("📄", self.show_bat), ("🌐", self.open_web),
+        for txt, cmd in (("✕", self.remove), ("✎", self.edit), ("📍", self.show_locations), ("🌐", self.open_web),
                          ("📂", self.open_folder), ("⟳", self.run_now)):
             ctk.CTkButton(foot, text=txt, width=32, height=30, corner_radius=8, fg_color="transparent",
                           hover_color=("#ececf3", "#2a2c38"), text_color=("#333", "#ddd"),
@@ -1447,6 +1469,9 @@ class TileCard(ctk.CTkFrame):
     def run_now(self):
         self.app.run_tile(self.tile, manual=True)
 
+    def show_locations(self):
+        LocationsDialog(self.app, self.tile)
+
     def show_bat(self):
         p = bat_path(self.tile)
         if not os.path.exists(p):
@@ -1471,6 +1496,207 @@ class TileCard(ctk.CTkFrame):
         if messagebox.askyesno(APP_NAME, f"Task „{self.tile['name']}“ löschen?\n\n"
                                          "Der Repo-Ordner auf der Festplatte bleibt unangetastet."):
             self.app.remove_tile(self.tile)
+
+
+class _Dialog(ctk.CTkToplevel):
+    def __init__(self, app, title, size):
+        super().__init__(app)
+        self.app = app
+        self.title(title)
+        self.geometry(size)
+        self.transient(app)
+        self.configure(fg_color=("#f4f4f8", "#15161c"))
+        self.after(250, lambda: self.iconbitmap(ICON_PATH))
+        self.after(150, lambda: (self.lift(), self.focus_force()))
+        self.body = ctk.CTkScrollableFrame(self, fg_color="transparent")
+        self.body.pack(fill="both", expand=True, padx=8, pady=8)
+        self.body.grid_columnconfigure(0, weight=1)
+        self.row = 0
+
+    def heading(self, text, sub=None):
+        ctk.CTkLabel(self.body, text=text, anchor="w", font=ctk.CTkFont(family="Segoe UI", size=20, weight="bold")
+                     ).grid(row=self.row, column=0, sticky="ew", padx=14, pady=(6, 0))
+        self.row += 1
+        if sub:
+            ctk.CTkLabel(self.body, text=sub, anchor="w", justify="left", text_color=GRAY, wraplength=640,
+                         font=ctk.CTkFont(size=12)).grid(row=self.row, column=0, sticky="ew", padx=14, pady=(2, 6))
+            self.row += 1
+
+    def section(self, text):
+        ctk.CTkLabel(self.body, text=text, anchor="w", font=ctk.CTkFont(family="Segoe UI", size=13, weight="bold")
+                     ).grid(row=self.row, column=0, sticky="ew", padx=14, pady=(14, 4))
+        self.row += 1
+
+    def copy(self, text, what="Kopiert"):
+        self.clipboard_clear()
+        self.clipboard_append(text)
+        self.app.log(f"{what} in die Zwischenablage", "info", to_file=False)
+
+    def entry(self, label, value, ok=None, buttons=()):
+        box = ctk.CTkFrame(self.body, corner_radius=10, fg_color=("#ffffff", "#1b1c24"))
+        box.grid(row=self.row, column=0, sticky="ew", padx=10, pady=3)
+        box.grid_columnconfigure(1, weight=1)
+        self.row += 1
+        mark, col = ("✓", STATUS_COLORS["ok"]) if ok else ("✗", STATUS_COLORS["error"]) if ok is False else ("•", GRAY)
+        ctk.CTkLabel(box, text=mark, width=22, text_color=col, font=ctk.CTkFont(size=15, weight="bold")
+                     ).grid(row=0, column=0, rowspan=2, padx=(10, 2))
+        ctk.CTkLabel(box, text=label, anchor="w", font=ctk.CTkFont(family="Segoe UI", size=12, weight="bold")
+                     ).grid(row=0, column=1, sticky="ew", pady=(6, 0))
+        val = ctk.CTkEntry(box, height=26, border_width=0, fg_color="transparent", font=ctk.CTkFont(family="Consolas", size=12))
+        val.insert(0, value)
+        val.configure(state="readonly")
+        val.grid(row=1, column=1, sticky="ew", pady=(0, 6))
+        bf = ctk.CTkFrame(box, fg_color="transparent")
+        bf.grid(row=0, column=2, rowspan=2, padx=8)
+        for text, cmd in tuple(buttons) + (("Kopieren", lambda: self.copy(value, label)),):
+            ctk.CTkButton(bf, text=text, width=10, height=28, corner_radius=8, fg_color=("#e4e4ee", "#2a2c38"),
+                          hover_color=("#d8d8e4", "#343645"), text_color=("#222", "#e6e6ee"),
+                          font=ctk.CTkFont(size=12), command=cmd).pack(side="left", padx=2)
+
+
+class LocationsDialog(_Dialog):
+    """„Wo liegt meine Datei?“ – alles, was UpKeep für einen Task angelegt hat, mit Pfaden."""
+
+    def __init__(self, app, tile):
+        super().__init__(app, f"Wo liegt was? – {tile['name']}", "760x720")
+        self.tile = tile
+        self._build()
+        app.refresh_tasks()
+
+    def _build(self):
+        t, app = self.tile, self.app
+        info = app.task_info or {}
+        self.heading(f"📍  Wo liegt was? – {t['name']}",
+                     "Alles, was UpKeep für diesen Task angelegt hat. So kannst du jederzeit nachsehen, "
+                     "was Windows automatisch ausführt, und es im Notfall auch von Hand entfernen.")
+
+        self.section("Windows-Aufgabenplanung")
+        entries = []
+        if t.get("autostart"):
+            entries.append(("Windows-Aufgabe (Update)", t.get("task") or task_name(t), t["id"]))
+            if t.get("app_enabled") and (t.get("app_logon") or t.get("app_watchdog")):
+                entries.append(("Windows-Aufgabe (App-Start / Wächter)", t.get("app_task") or task_name(t, "-app"),
+                                t["id"] + "-app"))
+        if not entries:
+            ctk.CTkLabel(self.body, text="Dieser Task ist nicht in Windows eingetragen – er läuft nur, wenn du ⟳ klickst.",
+                         anchor="w", text_color=GRAY).grid(row=self.row, column=0, sticky="ew", padx=14)
+            self.row += 1
+        for label, name, key in entries:
+            known = app.task_info is not None
+            ok = (key in info) if known else None
+            extra = ""
+            if ok and info[key].get("next"):
+                extra = f"   ·   nächster Lauf {info[key]['next']:%d.%m. %H:%M}"
+            self.entry(label + extra, "\\" + name, ok,
+                       buttons=(("Aufgabenplanung öffnen", open_task_scheduler),))
+
+        self.section("Dateien auf deinem PC")
+        files = [(".bat-Skript (das führt Windows aus)", bat_path(t))]
+        if t.get("source") == "release":
+            files += [("Release-Updater (PowerShell)", RELUPD_PATH),
+                      ("Einstellungen des Updates", release_json_path(t)),
+                      ("Installierte Version (Merker)", release_state_path(t))]
+        if t.get("app_enabled"):
+            files += [("App-Steuerung (PowerShell)", APPCTL_PATH),
+                      ("App-Einstellungen", app_json_path(t)),
+                      ("Laufende App (PID-Datei)", pid_path(t))]
+        files += [("Letztes Ergebnis", status_path(t)),
+                  ("Protokoll aller Läufe", LOG_PATH),
+                  ("UpKeep-Einstellungen (alle Tasks)", CONFIG_PATH)]
+        for label, path in files:
+            self.entry(label, path, os.path.exists(path), buttons=(("Zeigen", lambda p=path: reveal(p)),))
+        self.entry("Hauptordner der App" if t.get("source") == "release" else "Repo-Ordner", t["path"],
+                   os.path.isdir(t["path"]), buttons=(("Öffnen", lambda: reveal(t["path"])),))
+
+        self.section("Im Notfall von Hand entfernen")
+        cmds = [f'schtasks /Delete /TN "{name}" /F' for _, name, _ in entries]
+        cmds.append(f'Remove-Item "{os.path.join(TASK_DIR, t["id"])}.*"')
+        ctk.CTkLabel(self.body, anchor="w", justify="left", text_color=GRAY, wraplength=680,
+                     text="Normalerweise reicht ✕ am Task – das entfernt Windows-Aufgabe und Skripte. "
+                          "Falls UpKeep nicht mehr startet: Aufgabenplanung öffnen → Ordner „UpKeep“ → Aufgabe "
+                          "löschen. Oder diese Befehle in PowerShell ausführen (Dateien im Hauptordner bleiben):"
+                     ).grid(row=self.row, column=0, sticky="ew", padx=14)
+        self.row += 1
+        box = ctk.CTkTextbox(self.body, height=22 * len(cmds) + 16, font=ctk.CTkFont(family="Consolas", size=12),
+                             fg_color=("#ffffff", "#1b1c24"))
+        box.insert("1.0", "\n".join(cmds))
+        box.configure(state="disabled")
+        box.grid(row=self.row, column=0, sticky="ew", padx=10, pady=(6, 0))
+        self.row += 1
+        bf = ctk.CTkFrame(self.body, fg_color="transparent")
+        bf.grid(row=self.row, column=0, sticky="ew", padx=10, pady=(8, 10))
+        self.row += 1
+        ctk.CTkButton(bf, text="Befehle kopieren", fg_color=ACCENT, hover_color=ACCENT_HOVER,
+                      command=lambda: self.copy("\n".join(cmds), "Befehle")).pack(side="left")
+        if entries:
+            ctk.CTkButton(bf, text="Jetzt aus Windows austragen", fg_color="transparent", border_width=1,
+                          text_color=STATUS_COLORS["error"], border_color=STATUS_COLORS["error"],
+                          command=self._unregister).pack(side="left", padx=8)
+        ctk.CTkButton(bf, text="Datenordner öffnen", fg_color="transparent", border_width=1,
+                      text_color=("#333", "#ddd"), command=lambda: reveal(TASK_DIR)).pack(side="left")
+
+    def _unregister(self):
+        if messagebox.askyesno(APP_NAME, f"Windows-Aufgabe(n) für „{self.tile['name']}“ löschen?\n\n"
+                                         "Der Task bleibt in UpKeep erhalten, läuft aber nur noch manuell.", parent=self):
+            self.tile["autostart"] = False
+            self.app.tile_changed(self.tile)
+            self.destroy()
+
+
+class OrphansDialog(_Dialog):
+    """Windows-Aufgaben im Ordner „UpKeep“, zu denen es keinen Task (mehr) gibt."""
+
+    def __init__(self, app):
+        super().__init__(app, "Windows-Aufgaben ohne Task", "760x520")
+        self.heading("⚠  Windows-Aufgaben ohne Task",
+                     "Diese Aufgaben liegen in der Aufgabenplanung im Ordner „UpKeep“, gehören aber zu keinem "
+                     "Task in dieser UpKeep-Installation – z. B. weil die Einstellungen verloren gingen oder der "
+                     "Task woanders angelegt wurde. Windows führt sie trotzdem weiter aus.")
+        orphans = app.orphans()
+        if not orphans:
+            ctk.CTkLabel(self.body, text="Keine gefunden – alles sauber. ✓", text_color=STATUS_COLORS["ok"]
+                         ).grid(row=self.row, column=0, sticky="w", padx=14, pady=10)
+            return
+        for key, i in orphans:
+            bat = re.search(r'"([^"]+\.bat)"', i.get("action") or "")
+            bat = bat.group(1) if bat else ""
+            label = f"{i['name']}   ·   {i['state']}" + (f"   ·   nächster Lauf {i['next']:%d.%m. %H:%M}" if i.get("next") else "")
+            self.entry(label, bat or i.get("action") or "(keine Aktion)", os.path.exists(bat) if bat else None,
+                       buttons=(("Löschen", lambda n=i["name"], b=bat: self._delete(n, b)),))
+        bf = ctk.CTkFrame(self.body, fg_color="transparent")
+        bf.grid(row=self.row, column=0, sticky="ew", padx=10, pady=(10, 10))
+        self.row += 1
+        ctk.CTkButton(bf, text="Alle löschen", fg_color=STATUS_COLORS["error"], hover_color="#dc2626",
+                      command=lambda: self._delete_all(orphans)).pack(side="left")
+        ctk.CTkButton(bf, text="Aufgabenplanung öffnen", fg_color="transparent", border_width=1,
+                      text_color=("#333", "#ddd"), command=open_task_scheduler).pack(side="left", padx=8)
+        ctk.CTkLabel(self.body, anchor="w", text_color=GRAY, font=ctk.CTkFont(size=11),
+                     text="✗ = das Skript, auf das die Aufgabe zeigt, existiert nicht (mehr) – die Aufgabe läuft ins Leere."
+                     ).grid(row=self.row, column=0, sticky="ew", padx=14)
+        self.row += 1
+
+    def _delete(self, name, bat, ask=True):
+        if ask and not messagebox.askyesno(APP_NAME, f"Windows-Aufgabe „{name}“ löschen?", parent=self):
+            return
+        code, out, err = run_cmd(["schtasks", "/Delete", "/TN", name, "/F"])
+        if code == 0:
+            self.app.log(f"Verwaiste Windows-Aufgabe gelöscht: {name}", "warn")
+            if bat and os.path.dirname(os.path.normcase(bat)) == os.path.normcase(TASK_DIR):
+                tid = os.path.splitext(os.path.basename(bat))[0]
+                delete_task({"id": tid}, remove_files=True)
+        else:
+            self.app.log(f"Konnte {name} nicht löschen: {last_line(err or out, '')}", "err")
+        if ask:
+            self.destroy()
+            self.app.refresh_tasks()
+
+    def _delete_all(self, orphans):
+        if messagebox.askyesno(APP_NAME, f"{len(orphans)} Windows-Aufgabe(n) ohne Task löschen?", parent=self):
+            for _, i in orphans:
+                bat = re.search(r'"([^"]+\.bat)"', i.get("action") or "")
+                self._delete(i["name"], bat.group(1) if bat else "", ask=False)
+            self.destroy()
+            self.app.refresh_tasks()
 
 
 class TileEditor(ctk.CTkToplevel):
@@ -2269,10 +2495,11 @@ class App(ctk.CTk):
         side_btn(4, "⌕   Ordner scannen", self.scan_dialog)
         side_btn(5, "⇩   Tasks exportieren", self.export_tiles)
         side_btn(6, "⇪   Tasks importieren", self.import_tiles)
-        side_btn(7, "🪟   Aufgabenplanung öffnen", lambda: subprocess.Popen(["mmc.exe", "taskschd.msc"]))
+        side_btn(7, "🪟   Aufgabenplanung öffnen", open_task_scheduler)
+        side_btn(8, "📂   Datenordner öffnen", lambda: reveal(CONFIG_DIR))
 
         ctk.CTkLabel(side, text="EINSTELLUNGEN", text_color=GRAY, font=ctk.CTkFont(size=11, weight="bold"),
-                     anchor="w").grid(row=8, column=0, padx=22, pady=(26, 6), sticky="w")
+                     anchor="w").grid(row=9, column=0, padx=22, pady=(26, 6), sticky="w")
 
         def switch(row, text, initial, cmd):
             s = ctk.CTkSwitch(side, text=text, command=cmd, progress_color=ACCENT,
@@ -2281,13 +2508,13 @@ class App(ctk.CTk):
             s.grid(row=row, column=0, padx=22, pady=6, sticky="w")
             return s
 
-        self.sw_pause = switch(9, "Alle Aufgaben pausieren", self.cfg["paused"], self._toggle_pause)
-        self.sw_tray = switch(10, "Beim Schließen in Tray", self.cfg["tray_on_close"], self._toggle_tray)
-        self.sw_notify = switch(11, "Benachrichtigungen", self.cfg["notify"], self._toggle_notify)
+        self.sw_pause = switch(10, "Alle Aufgaben pausieren", self.cfg["paused"], self._toggle_pause)
+        self.sw_tray = switch(11, "Beim Schließen in Tray", self.cfg["tray_on_close"], self._toggle_tray)
+        self.sw_notify = switch(12, "Benachrichtigungen", self.cfg["notify"], self._toggle_notify)
 
-        side.grid_rowconfigure(12, weight=1)
+        side.grid_rowconfigure(13, weight=1)
         ctk.CTkLabel(side, text=f"v{APP_VERSION}  ·  Konfig: %APPDATA%\\{APP_NAME}", text_color=GRAY,
-                     font=ctk.CTkFont(size=10)).grid(row=13, column=0, padx=22, pady=14, sticky="sw")
+                     font=ctk.CTkFont(size=10)).grid(row=14, column=0, padx=22, pady=14, sticky="sw")
 
         # main
         main = ctk.CTkFrame(self, fg_color="transparent")
@@ -2302,6 +2529,10 @@ class App(ctk.CTk):
         self.pill = ctk.CTkLabel(header, text="", height=28, corner_radius=14,
                                  font=ctk.CTkFont(family="Segoe UI", size=12, weight="bold"))
         self.pill.pack(side="right")
+        self.orphan_btn = ctk.CTkButton(header, text="", height=28, corner_radius=14, fg_color=("#fff4e0", "#3a2a10"),
+                                        hover_color=("#ffe9c2", "#4a3514"), text_color="#f59e0b",
+                                        font=ctk.CTkFont(family="Segoe UI", size=12, weight="bold"),
+                                        command=lambda: OrphansDialog(self))
 
         self.grid_area = ctk.CTkScrollableFrame(main, fg_color="transparent")
         self.grid_area.grid(row=1, column=0, sticky="nsew")
@@ -2464,6 +2695,7 @@ class App(ctk.CTk):
                             self.sync_task(t)
                 for c in self.cards.values():
                     c.update_next()
+                self._update_orphan_banner()
             self.q.put(("call", done))
         self.task_pool.submit(job)
 
@@ -2494,6 +2726,19 @@ class App(ctk.CTk):
                         self.cards[tid].update_app()
             self.q.put(("call", done))
         self.pool.submit(job)
+
+    def orphans(self):
+        """[(key, info)] der Windows-Aufgaben unter „UpKeep“, zu denen es keinen Task gibt."""
+        ids = {t["id"] for t in self.cfg["tiles"]}
+        return [(k, i) for k, i in (self.task_info or {}).items() if k.split("-")[0] not in ids]
+
+    def _update_orphan_banner(self):
+        n = len(self.orphans())
+        if n:
+            self.orphan_btn.configure(text=f"  ⚠  {n} Windows-Aufgabe(n) ohne Task – ansehen  ")
+            self.orphan_btn.pack(side="right", padx=8)
+        else:
+            self.orphan_btn.pack_forget()
 
     def _migrate_run_key(self):
         if autostart_value(LEGACY_NAME):
